@@ -1,0 +1,8 @@
+numpy>=1.26,<3
+torch>=2.6,<3
+transformers>=5.19,<6
+huggingface_hub>=0.34,<2
+safetensors>=0.5
+pyarrow>=17
+nltk>=3.9,<4
+spacy>=3.8,<4

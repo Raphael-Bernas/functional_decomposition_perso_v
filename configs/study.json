@@ -1,0 +1,277 @@
+{
+  "seed": 917726,
+  "per_task": 24,
+  "dtype": "float16",
+  "batch_size": 24,
+  "workspace_mib": 1024,
+  "profiles": {
+    "main": {
+      "max_positions": 8,
+      "anchors": 10,
+      "holdout": 12,
+      "calibration": 8,
+      "fraction": 0.25
+    },
+    "wide": {
+      "max_positions": 14,
+      "anchors": 10,
+      "holdout": 10,
+      "calibration": 8,
+      "fraction": 0.15
+    },
+    "small": {
+      "max_positions": 5,
+      "anchors": 6,
+      "holdout": 8,
+      "calibration": 6,
+      "fraction": 0.6
+    },
+    "large_bank": {
+      "max_positions": 8,
+      "anchors": 18,
+      "holdout": 12,
+      "calibration": 8,
+      "fraction": 0.25
+    },
+    "dense": {
+      "max_positions": 8,
+      "anchors": 8,
+      "holdout": 8,
+      "calibration": 8,
+      "fraction": 0.5
+    }
+  },
+  "panels": [
+    {
+      "name": "primary_factorial",
+      "laws": [
+        "mask",
+        "uniform",
+        "zipf",
+        "coherent"
+      ],
+      "groupings": [
+        "position",
+        "syntax",
+        "agreed"
+      ],
+      "targets": [
+        "top5_other",
+        "top16_other",
+        "top32_other",
+        "top64_other",
+        "top128_other",
+        "choice_probability",
+        "gold_log_odds",
+        "entropy"
+      ]
+    },
+    {
+      "name": "alternative_grouping",
+      "laws": [
+        "mask",
+        "uniform",
+        "zipf",
+        "coherent"
+      ],
+      "groupings": [
+        "word",
+        "word_type",
+        "token_id",
+        "frequency",
+        "frequency_fixed",
+        "frequency_only",
+        "syntax_fixed",
+        "function_only",
+        "agreed_potential",
+        "agreed_adjacent",
+        "random_matched",
+        "adaptive_rebuild",
+        "agreed_semantic"
+      ],
+      "targets": [
+        "top32_other",
+        "choice_probability"
+      ],
+      "per_task": 8
+    },
+    {
+      "name": "output_scaling",
+      "laws": [
+        "mask",
+        "uniform",
+        "zipf",
+        "coherent"
+      ],
+      "groupings": [
+        "position",
+        "syntax",
+        "agreed"
+      ],
+      "targets": [
+        "top32_log_probability",
+        "top32_centered_logit",
+        "temperature_half",
+        "temperature_two",
+        "choice_shift"
+      ],
+      "per_task": 6
+    },
+    {
+      "name": "full_vocabulary",
+      "laws": [
+        "mask",
+        "uniform",
+        "zipf",
+        "coherent"
+      ],
+      "groupings": [
+        "position",
+        "syntax",
+        "agreed"
+      ],
+      "targets": [
+        "top32_other",
+        "full_probability"
+      ],
+      "profile": "small",
+      "per_task": 2
+    },
+    {
+      "name": "exact_control",
+      "laws": [
+        "mask",
+        "uniform",
+        "zipf",
+        "coherent"
+      ],
+      "groupings": [
+        "position"
+      ],
+      "targets": [
+        "top32_other",
+        "full_probability"
+      ],
+      "profile": "small",
+      "cutoff": false,
+      "exhaustive": true,
+      "per_task": 1
+    },
+    {
+      "name": "reference_gate",
+      "laws": [
+        "mask",
+        "uniform",
+        "zipf",
+        "coherent"
+      ],
+      "groupings": [
+        "position",
+        "agreed"
+      ],
+      "targets": [
+        "top32_other",
+        "choice_probability"
+      ],
+      "cutoff": false,
+      "per_task": 4
+    },
+    {
+      "name": "tight_tolerance",
+      "laws": [
+        "mask",
+        "uniform",
+        "zipf",
+        "coherent"
+      ],
+      "groupings": [
+        "position",
+        "syntax",
+        "agreed"
+      ],
+      "targets": [
+        "top32_other",
+        "choice_probability"
+      ],
+      "epsilon": 0.01,
+      "per_task": 4
+    },
+    {
+      "name": "loose_tolerance",
+      "laws": [
+        "mask",
+        "uniform",
+        "zipf",
+        "coherent"
+      ],
+      "groupings": [
+        "position",
+        "syntax",
+        "agreed"
+      ],
+      "targets": [
+        "top32_other",
+        "choice_probability"
+      ],
+      "epsilon": 0.15,
+      "per_task": 4
+    },
+    {
+      "name": "wider_context",
+      "laws": [
+        "mask",
+        "uniform",
+        "zipf",
+        "coherent"
+      ],
+      "groupings": [
+        "position",
+        "syntax",
+        "agreed"
+      ],
+      "targets": [
+        "top32_other",
+        "choice_probability"
+      ],
+      "profile": "wide",
+      "per_task": 2
+    },
+    {
+      "name": "larger_anchor_bank",
+      "laws": [
+        "mask",
+        "uniform",
+        "zipf",
+        "coherent"
+      ],
+      "groupings": [
+        "position",
+        "agreed"
+      ],
+      "targets": [
+        "top32_other"
+      ],
+      "profile": "large_bank",
+      "per_task": 2
+    },
+    {
+      "name": "denser_edits",
+      "laws": [
+        "mask",
+        "uniform",
+        "zipf",
+        "coherent"
+      ],
+      "groupings": [
+        "position",
+        "agreed"
+      ],
+      "targets": [
+        "top32_other",
+        "choice_probability"
+      ],
+      "profile": "dense",
+      "per_task": 1
+    }
+  ]
+}

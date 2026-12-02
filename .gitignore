@@ -1,0 +1,10 @@
+__pycache__/
+.pytest_cache/
+.venv/
+*.pyc
+results/
+data/
+models/
+.env
+.env.*
+*.safetensors
