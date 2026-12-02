@@ -19,6 +19,7 @@ def main(argv=None):
     parser.add_argument('--work-dir', type=Path, default=ROOT.parent / 'token_decomposition_study_results',
                         help='External storage for models, datasets and results')
     parser.add_argument('--run-dir', type=Path, help='Override the external result directory')
+    parser.add_argument('--lexicon-dir', type=Path, help='External WordNet cache, defaults to a per-user cache')
     parser.add_argument('--device', choices=('auto', 'cpu', 'cuda', 'mps'), default='auto')
     parser.add_argument('--dtype', choices=('auto', 'float16', 'bfloat16', 'float32'), default='auto')
     parser.add_argument('--batch-size', type=int, help='Override inference batch size for available GPU memory')
@@ -31,7 +32,8 @@ def main(argv=None):
     spec = get_model(args.model)
     work = args.work_dir.resolve()
     run = (args.run_dir or work / 'runs' / f'{spec.slug}-{args.profile}').resolve()
-    if work.is_relative_to(ROOT) or run.is_relative_to(ROOT):
+    lexicons = (args.lexicon_dir or Path.home() / '.cache/token-decomposition-study/lexicons').resolve()
+    if any(path.is_relative_to(ROOT) for path in (work, run, lexicons)):
         parser.error('Choose storage paths outside the code directory')
     if args.status:
         return launch(['--status', '--results-dir', str(run)])
@@ -55,7 +57,6 @@ def main(argv=None):
 
     models = work / 'models' / spec.slug
     data = work / 'data'
-    lexicons = work / 'lexicons'
     print(f'Preparing {spec.hub_id} at {spec.revision}', flush=True)
     try:
         prepare_model(models, spec)

@@ -32,7 +32,7 @@ python study.py llama --device cuda
 
 Use `--device auto` to select CUDA, Apple Metal, or CPU in that order. On a multi-GPU host, give each launch its own GPU through the scheduler or `CUDA_VISIBLE_DEVICES`. Run the command from a persistent scheduler job or terminal session. The default 22-hour budget starts after asset preparation. Set `--hours` for the worker allocation. The supervisor accepts up to 24 hours per launch.
 
-Everything is stored in the checkout's sibling directory `token_decomposition_study_results` by default. Use `--work-dir /path/to/persistent/storage` to choose another location and pass the same option when resuming or monitoring. Each model and profile has its own output directory, such as `runs/gemma-study` or `runs/llama-study`. A separate `--run-dir` can reuse the same downloaded assets for another run. The downloaded weights and recorded results live outside the Git checkout.
+Model weights, benchmarks, and results are stored in the checkout's sibling directory `token_decomposition_study_results` by default. Use `--work-dir /path/to/persistent/storage` to choose another location and pass the same option when resuming or monitoring. Each model and profile has its own output directory, such as `runs/gemma-study` or `runs/llama-study`. A separate `--run-dir` can reuse the same downloaded assets for another run. The runner reads the verified WordNet ZIP directly from `~/.cache/token-decomposition-study/lexicons`. Use `--lexicon-dir` to select an existing cache or a private directory on the cluster.
 
 ```bash
 python study.py gemma --prepare-only

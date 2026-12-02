@@ -16,7 +16,7 @@ import numpy as np
 import torch
 
 from dataset import choice_token_ids, format_example, load_examples, source_manifest
-from assets import WIKITEXT_SHA, checkpoint_info
+from assets import WIKITEXT_SHA, WORDNET_SHA, checkpoint_info
 from lattice import run_search
 from metrics import score_reconstruction
 from model import NextTokenModel, PromptOracle, TARGETS, resolve_execution
@@ -187,9 +187,12 @@ def run(args):
     frequency_sha = sha_file(args.data_dir / 'wikitext_train.parquet')
     if frequency_sha != WIKITEXT_SHA:
         raise ValueError('Unexpected token-frequency reference corpus')
+    lexicon_sha = sha_file(wordnet_path())
+    if lexicon_sha != WORDNET_SHA:
+        raise ValueError('Unexpected WordNet archive. Run study.py to prepare the pinned archive.')
     plan = dict(
         schema=2, config=config, data=source, wikitext_sha256=frequency_sha, model=model_info,
-        wordnet_sha256=sha_file(wordnet_path()),
+        wordnet_sha256=lexicon_sha,
         code={name: sha_file(repo / name) for name in
               ('adapter.py', 'assets.py', 'dataset.py', 'interventions.py', 'lattice.py', 'metrics.py',
                'model.py', 'models.py', 'run.py')},

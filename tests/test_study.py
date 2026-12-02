@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -20,6 +21,7 @@ def test_single_model_uses_the_full_plan_and_its_own_result_directory(tmp_path, 
     monkeypatch.setattr(assets, 'prepare_data', lambda *_: None)
     monkeypatch.setattr(study, 'launch', lambda argv: calls.append(dict(zip(argv[::2], argv[1::2]))) or 0)
     monkeypatch.delenv('NLTK_DATA', raising=False)
+    monkeypatch.setattr(study.Path, 'home', lambda: tmp_path / 'home')
 
     assert study.main([name, '--work-dir', str(tmp_path), '--device', 'cpu', '--batch-size', '8']) == 0
     assert len(calls) == 2
@@ -28,6 +30,7 @@ def test_single_model_uses_the_full_plan_and_its_own_result_directory(tmp_path, 
     assert calls[1]['--batch-size'] == '8'
     assert Path(calls[1]['--config']).name == 'study.json'
     assert Path(calls[1]['--results-dir']) == tmp_path / 'runs' / f'{spec.slug}-study'
+    assert Path(os.environ['NLTK_DATA']) == tmp_path / 'home/.cache/token-decomposition-study/lexicons'
 
 
 def test_snapshot_provenance_detects_other_model_and_changed_tokenizer(tmp_path):

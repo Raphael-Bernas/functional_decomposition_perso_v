@@ -8,6 +8,7 @@ import json
 import shutil
 import tempfile
 from urllib.request import urlopen
+from urllib.error import URLError
 
 from dataset import DATASETS, fetch_datasets, source_manifest
 from models import MODEL_NAMES, get_model
@@ -22,6 +23,11 @@ WIKITEXT_SHA = 'e83889baabc497075506f91975be5fac0d45c5290b6b20582c8cd1e853d0c9f7
 WIKITEXT_URL = ('https://huggingface.co/datasets/Salesforce/wikitext/resolve/'
                'b08601e04326c79dfdd32d625aee71d232d685c3/wikitext-2-raw-v1/'
                'train-00000-of-00001.parquet')
+WORDNET_SHA = 'cbda5ea6eef7f36a97a43d4a75f85e07fccbb4f23657d27b4ccbc93e2646ab59'
+WORDNET_URLS = (
+    'https://www.nltk.org/nltk_data/packages/corpora/wordnet.zip',
+    'https://nltk.github.io/nltk_data/packages/corpora/wordnet.zip',
+)
 
 
 def digest(path):
@@ -111,24 +117,28 @@ def prepare_model(model_dir, spec):
 
 
 def prepare_data(data_dir, lexicon_dir):
-    import nltk
-
     wordnet = lexicon_dir / 'corpora/wordnet.zip'
     wikitext = data_dir / 'wikitext_train.parquet'
-    if wordnet.is_file() and wikitext.is_file() and all((data_dir / spec.filename).is_file()
-                                                        for spec in DATASETS.values()):
-        if digest(wikitext) == WIKITEXT_SHA and all(spec['matches_pinned_source']
-                                                 for spec in source_manifest(data_dir).values()):
+    benchmarks_ready = all((data_dir / spec.filename).is_file() for spec in DATASETS.values())
+    if not (benchmarks_ready and wikitext.is_file() and digest(wikitext) == WIKITEXT_SHA
+            and all(spec['matches_pinned_source'] for spec in source_manifest(data_dir).values())):
+        data_dir.mkdir(parents=True, exist_ok=True)
+        with (data_dir / '.prepare.lock').open('a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            fetch_datasets(data_dir)
+            fetch_file(WIKITEXT_URL, wikitext, WIKITEXT_SHA)
+    if wordnet.is_file() and digest(wordnet) == WORDNET_SHA:
+        return
+    lexicon_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    wordnet.parent.mkdir(mode=0o700, exist_ok=True)
+    failures = []
+    for url in WORDNET_URLS:
+        try:
+            fetch_file(url, wordnet, WORDNET_SHA)
             return
-    for directory in (data_dir, lexicon_dir):
-        directory.mkdir(parents=True, exist_ok=True)
-    with (data_dir / '.prepare.lock').open('a') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        fetch_datasets(data_dir)
-        fetch_file(WIKITEXT_URL, wikitext, WIKITEXT_SHA)
-        if not wordnet.is_file():
-            if not nltk.download('wordnet', download_dir=str(lexicon_dir), raise_on_error=True):
-                raise RuntimeError('WordNet download failed')
+        except (URLError, ValueError) as error:
+            failures.append(f'{url} ({error})')
+    raise RuntimeError('Could not fetch the pinned WordNet archive: ' + ', '.join(failures))
 
 
 def main():
