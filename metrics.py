@@ -7,6 +7,7 @@ import numpy as np
 
 PROBABILITY_TOLERANCE = 2e-5
 LOG_FLOOR = 1e-12
+SIMPLEX_ACTIVE_SET_WIDTH = 4096
 
 
 def _ratio(numerator, denominator):
@@ -59,14 +60,30 @@ def _regression(truth, prediction):
     }
 
 
+def _active_simplex_threshold(centered):
+    # The maximum coordinate is zero. Its projected mass cannot exceed one,
+    # so coordinates at or below -1 never belong to the positive support.
+    active = centered[centered > -1]
+    for _ in range(12):
+        threshold = (active.sum() - 1) / active.size
+        keep = active > threshold
+        if keep.all():
+            return threshold
+        # Removing entries below the threshold can only raise it.
+        active = active[keep]
+    return None
+
+
 def _simplex(row):
     """Euclidean projection onto nonnegative coordinates summing to one."""
     if row.min() >= 0 and abs(row.sum() - 1) <= 1e-12:
         return row
     centered = row - row.max()
-    ordered = np.sort(centered)[::-1]
-    thresholds = (ordered.cumsum() - 1) / np.arange(1, len(row) + 1)
-    threshold = thresholds[np.count_nonzero(ordered > thresholds) - 1]
+    threshold = _active_simplex_threshold(centered) if len(row) >= SIMPLEX_ACTIVE_SET_WIDTH else None
+    if threshold is None:
+        ordered = np.sort(centered)[::-1]
+        thresholds = (ordered.cumsum() - 1) / np.arange(1, len(row) + 1)
+        threshold = thresholds[np.count_nonzero(ordered > thresholds) - 1]
     projected = np.maximum(centered - threshold, 0)
     return projected / projected.sum()
 

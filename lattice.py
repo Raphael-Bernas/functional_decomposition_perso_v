@@ -7,9 +7,12 @@ donors yields the additive terms used for search and held-out reconstruction.
 from __future__ import annotations
 
 import math
+import mmap
 import time
 from collections import Counter, OrderedDict
 from heapq import heappop, heappush
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import numpy as np
 
@@ -84,6 +87,52 @@ def _evaluated_quality(truth, prediction, decisions, projection):
         scores["projected"]["true_top1_in_frozen_list"] = float(np.isin(truth.argmax(1), projection).mean())
         scores["projected"]["mean_other_mass"] = float(projected_truth[:, -1].mean())
     return scores
+
+
+class _ComponentSpill:
+    """Store retained marginals on disk beyond the resident component budget."""
+
+    def __init__(self, directory, resident_bytes):
+        self.directory = Path(directory)
+        self.resident_bytes = resident_bytes
+        self.scratch = None
+        self.files = []
+        self.stats = {phase: dict(components=0, arrays=0, bytes=0) for phase in ('search', 'holdout')}
+
+    def store(self, phase, *values):
+        if self.scratch is None:
+            self.directory.mkdir(parents=True, exist_ok=True)
+            self.scratch = TemporaryDirectory(prefix='lattice-', dir=self.directory)
+        path = Path(self.scratch.name) / f'{len(self.files)}.bin'
+        size = sum(array.nbytes for array in values)
+        with path.open('w+b') as stream:
+            for array in values:
+                array.tofile(stream)
+            mapping = mmap.mmap(stream.fileno(), size, access=mmap.ACCESS_READ)
+        self.files.append((path, mapping))
+        result = []
+        offset = 0
+        for array in values:
+            result.append(np.ndarray(array.shape, dtype=array.dtype, buffer=mapping, offset=offset))
+            offset += array.nbytes
+        summary = self.stats[phase]
+        summary['components'] += 1
+        summary['arrays'] += len(values)
+        summary['bytes'] += size
+        return tuple(result)
+
+    def release(self):
+        while self.files:
+            path, mapping = self.files.pop()
+            mapping.close()
+            path.unlink(missing_ok=True)
+
+    def close(self):
+        try:
+            self.release()
+        finally:
+            if self.scratch is not None:
+                self.scratch.cleanup()
 
 
 class _PointCache:
@@ -241,11 +290,12 @@ def _training_component(mask, groups, anchors, truth, components, oracle):
 
 
 def _heldout(oracle, points, anchors, anchor_truth, groups, support, decisions, projection, checkpoints,
-             collect_details):
+             collect_details, spill):
     truth = oracle.values(points)
     oracle.pin(points, truth)
     baseline = np.broadcast_to(anchor_truth.mean(axis=0), truth.shape)
     components = {0: baseline}
+    memory = baseline[0].nbytes
     prediction = baseline.copy()
     full = (1 << len(groups)) - 1
     variance = _variance(truth)
@@ -265,7 +315,11 @@ def _heldout(oracle, points, anchors, anchor_truth, groups, support, decisions, 
             row, _ = _hybrid_means(oracle, points, anchors, _group_columns(mask, groups), False)
         for subset in submasks(mask, proper=True):
             row -= components[subset]
-        components[mask] = row
+        if spill is not None and memory + row.nbytes > spill.resident_bytes:
+            components[mask], = spill.store('holdout', row)
+        else:
+            components[mask] = row
+            memory += row.nbytes
         prediction += row
         if count == len(groups) + 1 or count == len(support) or count & (count - 1) == 0:
             checkpoint(count, mask)
@@ -326,7 +380,7 @@ def run_search(anchors, groups, evaluate, *, holdout=None, epsilon=.05, referenc
                guard=None, point_cache_bytes=0, max_component_bytes=1 << 30,
                max_holdout_queries=None, holdout_fraction=.25, focus_indices=(),
                decision_indices=None, projection_indices=None, on_step=None, return_arrays=False,
-               collect_details=False, exhaustive=False):
+               collect_details=False, exhaustive=False, spill_directory=None):
     """Run the lattice using whole-bank hybrids and optional independent holdout rows.
 
     ``evaluate`` receives actual integer token rows and returns scalar or vector
@@ -338,6 +392,9 @@ def run_search(anchors, groups, evaluate, *, holdout=None, epsilon=.05, referenc
     ``collect_details`` adds all native focus contributions and held-out order summaries.
     ``exhaustive`` continues past the target error until all 2**d subsets are
     retained or a resource boundary is reached. Use it with small group counts.
+    ``spill_directory`` makes the component byte limit a resident threshold.
+    Further retained components stay in lossless file-backed arrays until the
+    end of their phase. The threshold covers retained marginals only.
     """
     anchors = _token_rows(anchors)
     holdout = _token_rows(holdout) if holdout is not None else None
@@ -356,6 +413,25 @@ def run_search(anchors, groups, evaluate, *, holdout=None, epsilon=.05, referenc
         raise ValueError("max_seconds must be finite and positive")
     if exhaustive and reference_cutoff:
         raise ValueError("exhaustive search requires reference_cutoff=False")
+
+    spill = (_ComponentSpill(spill_directory, max_component_bytes)
+             if spill_directory is not None and max_component_bytes is not None else None)
+    try:
+        return _run_search(anchors, groups, evaluate, holdout, epsilon, reference_cutoff,
+                           batch_size, max_queries, max_nodes, max_seconds, deadline, guard,
+                           point_cache_bytes, max_component_bytes, max_holdout_queries,
+                           holdout_fraction, focus_indices, decision_indices, projection_indices,
+                           on_step, return_arrays, collect_details, exhaustive, spill)
+    finally:
+        if spill is not None:
+            spill.close()
+
+
+def _run_search(anchors, groups, evaluate, holdout, epsilon, reference_cutoff, batch_size,
+                max_queries, max_nodes, max_seconds, deadline, guard, point_cache_bytes,
+                max_component_bytes, max_holdout_queries, holdout_fraction, focus_indices,
+                decision_indices, projection_indices, on_step, return_arrays, collect_details,
+                exhaustive, spill):
 
     start = time.monotonic()
     end = start + max_seconds if max_seconds is not None else None
@@ -388,7 +464,7 @@ def run_search(anchors, groups, evaluate, *, holdout=None, epsilon=.05, referenc
         oracle.check()
         if max_nodes is not None and computed >= max_nodes:
             raise BudgetStop("node_budget", "computed subset budget reached")
-        if max_component_bytes is not None and memory + 2 * truth.nbytes > max_component_bytes:
+        if spill is None and max_component_bytes is not None and memory + 2 * truth.nbytes > max_component_bytes:
             raise BudgetStop("memory_budget", "retained marginal workspace budget reached")
         row, col = _training_component(mask, groups, anchors, truth, components, oracle)
         computed += 1
@@ -397,9 +473,13 @@ def run_search(anchors, groups, evaluate, *, holdout=None, epsilon=.05, referenc
         potential = None
         if retained:
             potential = _energy(row - col if mask.bit_count() % 2 == 0 else row + col)
-            components[mask] = row, col
+            size = row.nbytes + col.nbytes
+            if spill is not None and memory + size > spill.resident_bytes:
+                components[mask] = spill.store('search', row, col)
+            else:
+                components[mask] = row, col
+                memory += size
             energies[mask] = energy
-            memory += row.nbytes + col.nbytes
             prediction[:] += row
             heappush(frontier, (-potential, mask.bit_count(), mask))
         if last_singleton:
@@ -464,6 +544,8 @@ def run_search(anchors, groups, evaluate, *, holdout=None, epsilon=.05, referenc
             result.update(anchor_truth=truth, anchor_prediction=prediction)
     if holdout is not None and initial_complete:
         components.clear()
+        if spill is not None:
+            spill.release()
         validation_start = time.monotonic()
         validation = _Oracle(evaluate, cache, batch_size, max_holdout_queries, end, deadline, guard)
         validation.pin(anchors, truth)
@@ -471,7 +553,7 @@ def run_search(anchors, groups, evaluate, *, holdout=None, epsilon=.05, referenc
         unqueried = np.array([row.tobytes() not in oracle.seen for row in holdout])
         try:
             quality, y, yhat = _heldout(validation, holdout, anchors, truth, groups,
-                                      result["support"], decisions, projection, checkpoints, collect_details)
+                                      result["support"], decisions, projection, checkpoints, collect_details, spill)
             result["holdout"] = dict(status="complete", **quality)
             if collect_details:
                 result["holdout"]["focused_outputs"] = dict(
@@ -490,4 +572,6 @@ def run_search(anchors, groups, evaluate, *, holdout=None, epsilon=.05, referenc
                                  checkpoints=checkpoints,
                                  holdout_rows_already_queried_during_search=int((~unqueried).sum()))
     result["total_seconds"] = time.monotonic() - start
+    if spill is not None:
+        result['component_spill'] = dict(resident_budget_bytes=spill.resident_bytes, **spill.stats)
     return result

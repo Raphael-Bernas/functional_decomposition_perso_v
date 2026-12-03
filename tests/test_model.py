@@ -4,14 +4,15 @@ import numpy as np
 import pytest
 import torch
 from tokenizers import Tokenizer, models
-from transformers import (Gemma4Config, Gemma4ForConditionalGeneration, Gemma4TextConfig,
+from transformers import (Gemma4AudioConfig, Gemma4AudioModel, Gemma4Config,
+                          Gemma4ForConditionalGeneration, Gemma4TextConfig,
                           LlamaConfig, LlamaForCausalLM, PreTrainedTokenizerFast)
 
 import model as inference
 
 
 @pytest.mark.parametrize('model_type', ('gemma4', 'llama'))
-def test_local_text_checkpoints_use_final_position_logits(tmp_path, model_type):
+def test_local_text_checkpoints_use_final_position_logits(tmp_path, monkeypatch, model_type):
     vocab_size = 144
     dimensions = dict(vocab_size=vocab_size, hidden_size=16, intermediate_size=24,
                       num_hidden_layers=3, num_attention_heads=2, num_key_value_heads=1,
@@ -22,7 +23,11 @@ def test_local_text_checkpoints_use_final_position_logits(tmp_path, model_type):
             vocab_size_per_layer_input=vocab_size, num_kv_shared_layers=1, final_logit_softcapping=30.,
             layer_types=['full_attention', 'sliding_attention', 'sliding_attention'],
         )
-        checkpoint = Gemma4ForConditionalGeneration(Gemma4Config(text_config=text))
+        audio = Gemma4AudioConfig(hidden_size=16, output_proj_dims=16, num_hidden_layers=1,
+                                  num_attention_heads=2, subsampling_conv_channels=[8, 8])
+        audio._attn_implementation = 'eager'
+        monkeypatch.setattr(Gemma4AudioModel, '_supports_sdpa', False)
+        checkpoint = Gemma4ForConditionalGeneration(Gemma4Config(text_config=text, audio_config=audio))
     else:
         checkpoint = LlamaForCausalLM(LlamaConfig(**dimensions))
     checkpoint.save_pretrained(tmp_path)
@@ -43,6 +48,9 @@ def test_local_text_checkpoints_use_final_position_logits(tmp_path, model_type):
     assert logits.dtype == runner.dtype == torch.float32
     assert runner.tokenizer.is_fast
     assert runner.bos_token_id == 2
+    if model_type == 'gemma4':
+        assert runner.model.config.audio_config._attn_implementation == 'eager'
+        assert runner.model.config.text_config._attn_implementation == 'sdpa'
     assert runner.counters()['model_rows'] == 2
     torch.testing.assert_close(logits, all_logits[:, -1])
 

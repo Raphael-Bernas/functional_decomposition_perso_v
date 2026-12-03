@@ -17,13 +17,17 @@ import torch
 
 from dataset import choice_token_ids, format_example, load_examples, source_manifest
 from assets import WIKITEXT_SHA, WORDNET_SHA, checkpoint_info
-from lattice import run_search
+from lattice import _project, run_search
 from metrics import score_reconstruction
 from model import NextTokenModel, PromptOracle, TARGETS, resolve_execution
 from models import MODEL_NAMES
 
 
 ARRAYS = ('anchor_truth', 'anchor_prediction', 'holdout_truth', 'holdout_prediction')
+TOP_WIDTHS = (5, 16, 32, 64, 128)
+JOB_FIELDS = ('profile', 'law', 'grouping', 'target', 'epsilon', 'cutoff', 'exhaustive')
+FULL_VECTOR_CACHE_MIB = 4096
+FULL_COMPONENT_RAM_MIB = 6144
 
 
 def atomic_write(path, write, mode):
@@ -82,6 +86,48 @@ def conditions(config, task_index):
                     key = sha256(json.dumps(job, sort_keys=True).encode()).hexdigest()[:16]
                     jobs.setdefault(key, job | {'id': key, 'panels': []})['panels'].append(panel['name'])
     return list(jobs.values())
+
+
+def full_vocabulary_conditions(case):
+    """Create one full-vocabulary fit for each condition with a prior top-k fit."""
+    jobs = {}
+    targets = {f'top{k}_other' for k in TOP_WIDTHS}
+    for reference_job in case['conditions']:
+        if reference_job['target'] not in targets:
+            continue
+        job = {key: reference_job[key] for key in JOB_FIELDS}
+        job['target'] = 'full_probability'
+        key = sha256(json.dumps(job, sort_keys=True).encode()).hexdigest()[:16]
+        matched = jobs.setdefault(key, job | {'id': key, 'panels': [], 'reference_jobs': {}})
+        matched['reference_jobs'][reference_job['target']] = reference_job['id']
+        matched['panels'] = list(dict.fromkeys(matched['panels'] + reference_job['panels']))
+    # Nearby jobs share full-width oracle rows, so keep each donor bank contiguous.
+    return sorted(jobs.values(), key=lambda job: (job['profile'], job['law']))
+
+
+def paired_output_scores(arrays, top_ids):
+    """Score one full-output reconstruction on each frozen top-k projection."""
+    result = {}
+    for k in TOP_WIDTHS:
+        indices = top_ids[:k]
+        split_scores = {}
+        for split in ('anchor', 'holdout', 'native'):
+            source = 'anchor' if split == 'native' else split
+            if source + '_truth' not in arrays:
+                continue
+            truth = arrays[source+'_truth']
+            prediction = arrays[source+'_prediction']
+            if split == 'native':
+                truth, prediction = truth[:1], prediction[:1]
+            actual, estimate = _project(truth, indices), _project(prediction, indices)
+            split_scores[split] = score_reconstruction(
+                actual, estimate, kind='probability', decision_indices=range(k),
+            ) | {
+                'true_top1_in_frozen_list': float(np.isin(truth.argmax(axis=1), indices).mean()),
+                'mean_other_mass': float(actual[:, -1].mean()),
+            }
+        result[f'top{k}_other'] = split_scores
+    return result
 
 
 def output_indices(target, oracle):
@@ -153,6 +199,12 @@ def run(args):
     import transformers
 
     config = read_json(args.config)
+    reference = None
+    if args.reference_run is not None:
+        from full_reference import open_reference
+        reference = open_reference(args.reference_run)
+        if reference.plan['config'] != config:
+            raise ValueError('The configuration differs from the completed top-k study')
     if args.batch_size is not None:
         config['batch_size'] = args.batch_size
     output = args.results_dir.resolve()
@@ -182,14 +234,24 @@ def run(args):
         raise ValueError('Benchmark files do not match the pinned sources')
     spec, model_info = checkpoint_info(args.model_dir, args.model)
     default_dtype = config.get('dtype', 'float16') if spec.slug == 'qwen' else 'auto'
+    if reference is not None:
+        if any(model_info.get(key) != value for key, value in reference.plan['model'].items()):
+            raise ValueError('The model checkpoint differs from the completed top-k study')
+        default_dtype = reference.device['dtype'].removeprefix('torch.')
     device, dtype = resolve_execution(args.device, args.dtype or default_dtype, spec)
     dtype_name = str(dtype).removeprefix('torch.')
+    if reference is not None and dtype_name != default_dtype:
+        raise ValueError(f'The top-k comparator used {default_dtype}. Use the same dtype for full vocabulary.')
     frequency_sha = sha_file(args.data_dir / 'wikitext_train.parquet')
     if frequency_sha != WIKITEXT_SHA:
         raise ValueError('Unexpected token-frequency reference corpus')
     lexicon_sha = sha_file(wordnet_path())
     if lexicon_sha != WORDNET_SHA:
         raise ValueError('Unexpected WordNet archive. Run study.py to prepare the pinned archive.')
+    if reference is not None:
+        expected_sources = dict(data=source, wikitext_sha256=frequency_sha, wordnet_sha256=lexicon_sha)
+        if any(reference.plan[key] != value for key, value in expected_sources.items()):
+            raise ValueError('The data fingerprints differ from the completed top-k study')
     plan = dict(
         schema=2, config=config, data=source, wikitext_sha256=frequency_sha, model=model_info,
         wordnet_sha256=lexicon_sha,
@@ -202,17 +264,33 @@ def run(args):
                      numpy=np.__version__, transformers=transformers.__version__, spacy=spacy.__version__,
                      spacy_model=spacy.info('en_core_web_sm')['version']),
     )
-    cases = []
-    per_task = {}
-    for example in examples:
-        index = per_task.get(example.task, 0)
-        per_task[example.task] = index + 1
-        cases.append((example, conditions(config, index)))
-    # Alternate ordinary and extension-rich rounds while keeping tasks interleaved.
-    rounds = [cases[i:i+len(per_task)] for i in range(0, len(cases), len(per_task))]
-    split = (len(rounds) + 1) // 2
-    cases = [case for pair in zip_longest(rounds[split:], rounds[:split], fillvalue=())
-             for group in pair for case in group]
+    if reference is None:
+        cases = []
+        per_task = {}
+        for example in examples:
+            index = per_task.get(example.task, 0)
+            per_task[example.task] = index + 1
+            cases.append((example, conditions(config, index)))
+        # Alternate ordinary and extension-rich rounds while keeping tasks interleaved.
+        rounds = [cases[i:i+len(per_task)] for i in range(0, len(cases), len(per_task))]
+        split = (len(rounds) + 1) // 2
+        cases = [case for pair in zip_longest(rounds[split:], rounds[:split], fillvalue=())
+                 for group in pair for case in group]
+    else:
+        by_id = {example.stable_id: example for example in examples}
+        if set(by_id) != set(reference.cases):
+            raise ValueError('The prompt IDs differ from the completed top-k study')
+        references = list(reference.cases.values())
+        cases = [(by_id[case['id']], full_vocabulary_conditions(case))
+                 for case in references[:args.reference_limit]]
+        if not cases or any(not jobs for _, jobs in cases):
+            raise ValueError('The reference is missing matching top-k conditions')
+        plan['full_vocabulary_reference'] = dict(
+            fingerprint=reference.fingerprint, device=reference.device, runtime=reference.plan['runtime'],
+            archived_coordinates=list(TOP_WIDTHS), cache_mib=FULL_VECTOR_CACHE_MIB,
+            component_ram_mib=FULL_COMPONENT_RAM_MIB,
+        )
+        plan['code']['full_reference.py'] = sha_file(repo / 'full_reference.py')
     plan['cases'] = [{'id': example.stable_id, 'task': example.task, 'conditions': jobs} for example, jobs in cases]
     manifest = output / 'plan.json'
     if manifest.exists() and read_json(manifest) != plan:
@@ -259,6 +337,8 @@ def run(args):
 
     progress('loading_model', force=True)
     model = NextTokenModel(args.model_dir, device, dtype_name, spec=spec)
+    if reference is not None and model.vocab != reference.device['vocabulary']:
+        raise ValueError('The vocabulary width differs from the completed top-k study')
     # Check every answer suffix before starting the first decomposition.
     prompts = {}
     for example, _ in cases:
@@ -269,7 +349,7 @@ def run(args):
         except ValueError as error:
             raise ValueError(f'{spec.hub_id} cannot score {example.stable_id}: {error}') from error
         prompts[example.stable_id] = (formatted, ids, answers)
-    interventions = ExperimentInterventions(model, args.data_dir)
+    interventions = ExperimentInterventions(model, args.data_dir) if reference is None else None
     save_json(output / 'device.json', dict(device=model.device, dtype=str(model.dtype), vocabulary=model.vocab,
                                            model=model_info['model'], bos_token_id=model.bos_token_id))
     print(f'Starting {len(cases)} prompts, {size} jobs, model={spec.hub_id}, device={model.device}', flush=True)
@@ -282,11 +362,24 @@ def run(args):
                 continue
             case_start, case_counts = time.monotonic(), model.counters()
             formatted, ids, answers = prompts[example.stable_id]
+            reference_native = None
+            if reference is not None:
+                archived_case = reference.case_data(example.stable_id)
+                reference_native = archived_case['model']
+                if list(ids) != archived_case['input_ids'] or list(answers) != reference_native['choice_ids']:
+                    raise ValueError(f'Tokenization differs from the top-k study for {example.stable_id}')
             oracle = PromptOracle(model, ids, answers, example.correct,
-                                  targets={job['target'] for job in jobs})
+                                  targets={job['target'] for job in jobs},
+                                  full_cache_mib=FULL_VECTOR_CACHE_MIB if reference is not None else 256,
+                                  frozen_top_ids=reference_native['top_ids'] if reference_native is not None else None)
             oracle.native['unrestricted_label_text_correct'] = (
                 oracle.native['top1_text'].strip() == formatted.correct_label
             )
+            if reference_native is not None:
+                oracle.native['reference_constrained_correct'] = reference_native['constrained_correct']
+                oracle.native['reference_top128_max_probability_delta'] = float(np.max(np.abs(
+                    np.asarray(oracle.native['reference_top_probs']) - reference_native['top_probs']
+                )))
             save_json(case_dir / 'native.json', dict(source=asdict(example), formatted=asdict(formatted),
                       input_ids=ids, model=oracle.native))
             prepared, banks, partitions, calibrations, equivalent_jobs = {}, {}, {}, {}, {}
@@ -305,11 +398,11 @@ def run(args):
                 bank_key = (profile_key, job['law'])
                 partition_key = (*bank_key, job['grouping'])
                 profile = config['profiles'][profile_key]
-                if profile_key not in prepared:
+                if reference is None and profile_key not in prepared:
                     prepared[profile_key] = interventions.prepare(
                         formatted, profile, seed_for(config['seed'], example.stable_id, profile_key),
                     )
-                if not prepared[profile_key].active:
+                if reference is None and not prepared[profile_key].active:
                     save_json(destination, dict(job=job, status='no_editable_scope', group_count=0))
                     completed += 1
                     continue
@@ -320,6 +413,11 @@ def run(args):
                     if bank_audit.exists():
                         with np.load(bank_file, allow_pickle=False) as archive:
                             banks[bank_key] = (dict(archive), read_json(bank_audit))
+                    elif reference is not None:
+                        rows, metadata = reference.bank(example.stable_id, *bank_key)
+                        banks[bank_key] = rows, metadata
+                        save_arrays(bank_file, **rows)
+                        save_json(bank_audit, metadata)
                     else:
                         banks[bank_key] = interventions.bank(
                             prepared[profile_key], job['law'], profile,
@@ -332,7 +430,10 @@ def run(args):
                 if partition_key not in partitions:
                     before = oracle.counters()
                     start = time.monotonic()
-                    if job['grouping'] == 'adaptive_rebuild':
+                    if reference is not None:
+                        groups, audit = reference.partition(example.stable_id, *partition_key)
+                        audit = dict(reused=True, reference_audit=audit)
+                    elif job['grouping'] == 'adaptive_rebuild':
                         probe = read_json(case_dir / 'jobs' / (probes[bank_key] + '.json'))
                         groups, audit = adaptive_partition(probe)
                     else:
@@ -378,8 +479,11 @@ def run(args):
                     anchors, groups, lambda batch: oracle.evaluate(job['target'], batch),
                     holdout=holdout, epsilon=job['epsilon'], reference_cutoff=job['cutoff'],
                     batch_size=config['batch_size'], max_nodes=None,
-                    max_component_bytes=config.get('workspace_mib', 1024) * 2**20, guard=guard,
+                    max_component_bytes=(FULL_COMPONENT_RAM_MIB if reference is not None else
+                                         config.get('workspace_mib', 1024)) * 2**20,
+                    guard=guard,
                     point_cache_bytes=(224 if job['target'] == 'full_probability' else 64) * 2**20,
+                    spill_directory=(args.scratch_dir or tempfile.gettempdir()) if reference is not None else None,
                     focus_indices=focus, decision_indices=decisions, return_arrays=True, collect_details=True,
                     projection_indices=oracle.top_ids[:32] if job['target'] == 'full_probability' else None,
                     exhaustive=job['exhaustive'],
@@ -396,6 +500,11 @@ def run(args):
                 if 'anchor_truth' in arrays:
                     scores['native'] = score_reconstruction(arrays['anchor_truth'][:1],
                                                             arrays['anchor_prediction'][:1], **kwargs)
+                if reference is not None and arrays:
+                    result['projected_scores'] = paired_output_scores(arrays, oracle.top_ids)
+                    result['archived_projection'] = 'top128_other'
+                    # Preserve paired output rows without writing a full-vocabulary NPZ for every fit.
+                    arrays = {key: _project(value, oracle.top_ids) for key, value in arrays.items()}
                 result.update(job=job, scores=scores, groups=groups, group_count=len(groups), grouping=audit,
                               bank_geometry=bank_geometry(anchors, holdout, groups),
                               distinct_anchor_rows=len({row.tobytes() for row in anchors}),
@@ -407,7 +516,8 @@ def run(args):
                     save_json(case_dir / 'partial' / (job_id + '.json'), result)
                     raise TimeoutError('Search reached the global run deadline')
                 if arrays:
-                    save_arrays(case_dir / 'arrays' / (job_id + '.npz'), **arrays)
+                    save_arrays(case_dir / ('projections' if reference is not None else 'arrays') /
+                                (job_id + '.npz'), **arrays)
                 save_json(destination, result)
                 completed += 1
                 progress()
@@ -440,10 +550,15 @@ def main():
     parser.add_argument('--device', choices=('auto', 'cpu', 'mps', 'cuda'), default='auto')
     parser.add_argument('--dtype', choices=('auto', 'float16', 'bfloat16', 'float32'))
     parser.add_argument('--batch-size', type=int)
+    parser.add_argument('--reference-run', type=Path)
+    parser.add_argument('--reference-limit', type=int)
+    parser.add_argument('--scratch-dir', type=Path)
     parser.add_argument('--deadline-epoch', type=float, required=True)
     args = parser.parse_args()
     if args.batch_size is not None and args.batch_size < 1:
         parser.error('--batch-size must be positive')
+    if args.reference_limit is not None and (args.reference_run is None or args.reference_limit < 1):
+        parser.error('--reference-limit needs a reference run and a positive prompt count')
     return run(args)
 
 

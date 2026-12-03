@@ -124,6 +124,10 @@ def summarize(results_dir, output_dir=None):
                 for split, scores in result.get('scores', {}).items():
                     for key, value in scores.items():
                         metrics[(*core, split, key)].append(value)
+                for target, splits in result.get('projected_scores', {}).items():
+                    for split, scores in splits.items():
+                        for key, value in scores.items():
+                            metrics[(*core, f'{split}_projected_{target}', key)].append(value)
                 for split, entries in (('anchor', result.get('orders')), ('holdout', holdout.get('orders'))):
                     if entries is not None:
                         eligible[(*core, split)][result.get('group_count', 0)] += 1

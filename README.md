@@ -47,6 +47,29 @@ To resume, repeat the same model, profile, and execution options with the same r
 
 The lower-level `assets.py` and `launch.py` commands accept `--model` and explicit asset paths. `preflight.py` counts candidate input sequences using the selected model's tokenizer. For a time estimate, pass recent throughput from that model with `--reference-tokens` and `--seconds-per-row`. Use `--help` for the full options.
 
+## Matched full-vocabulary study
+
+`full_vocabulary.py` runs Qwen, Llama, and Gemma sequentially on the selected device. For each model it creates one full-vocabulary condition for every combination in the completed study with a top-$k$ result. This yields 96 prompts and 3,632 conditions per model, including the main, grouping, tolerance, width, density, anchor-bank, and small control panels. It reuses the saved token rows, groups, and frozen vocabulary coordinates for each condition. Each new job records the IDs of its original comparisons. Model weights and precision match the archived run. The new and reference runtime and accelerator are recorded because kernels can change the numerical output.
+
+The runner accepts completed result directories or compact reference archives. In the default DEEL layout it reads `runs/llama-study` and `runs/gemma-study-deel13`. To stage Qwen from a separate machine, export the inputs from the completed Qwen run and copy the small archive to `references/qwen-topk.tar.gz` under the DEEL results directory.
+
+```bash
+python full_reference.py /path/to/runs/study-v1 /path/to/references/qwen-topk.tar.gz
+```
+
+In the remote checkout, use the same environment as the original runs.
+
+```bash
+python full_vocabulary.py --device cuda
+python full_vocabulary.py --status
+```
+
+Use `--qwen-reference`, `--llama-reference`, or `--gemma-reference` for a different source path. Add `--pilot-prompts 4` for a limited timing run or `--only gemma` to select one model. Full results go into `runs/full-vocabulary/{qwen,llama,gemma}`. Repeating the command resumes incomplete models and checks the reference fingerprints. The per-model wall limit defaults to 22 hours. For a long run, launch inside a persistent remote terminal session.
+
+The lattice scores the full output distribution and additionally scores its reconstruction on the original top-5, 16, 32, 64, and 128 coordinates plus `OTHER`. The output includes all raw full-width metrics, the projected metrics, selected interaction terms, and a compact top-128 archive for each distinct fit. Grouping and calibration come from the original study, with their original audit records available separately from the new search timing. For a matched comparison, use the saved reference job IDs and compare on the same coordinates.
+
+Full vectors use a 4 GiB host cache per prompt. Retained components above the 6 GiB host threshold spill losslessly to temporary scratch storage. Use `--scratch-dir` to specify a writable local volume with space for large fits. The worker saves compact projection matrices after scoring the entire vocabulary.
+
 ## Experimental design
 
 The four tasks are ARC-Easy test, ARC-Challenge test, HellaSwag validation, and CommonsenseQA development. The selection is deterministic and label-balanced within each task. ARC is filtered to four-choice items. The task scaffold asks the model to continue `Answer:` with one option letter. We record both accuracy among the listed letters and exact next-token accuracy across the vocabulary. These scores belong to this prompting protocol. The same raw text is used across models. A fixed beginning-of-sequence token is prepended when scoring Gemma and Llama. Token boundaries, editable positions and vocabulary coordinates follow each model’s tokenizer. [ARC](https://huggingface.co/datasets/allenai/ai2_arc) · [HellaSwag](https://huggingface.co/datasets/Rowan/hellaswag) · [CommonsenseQA](https://aclanthology.org/N19-1421/)

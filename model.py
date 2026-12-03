@@ -76,8 +76,9 @@ class NextTokenModel:
         self.bos_token_id = None if expected == 'qwen3_5' else self.tokenizer.bos_token_id
         if expected != 'qwen3_5' and self.bos_token_id is None:
             raise ValueError(f'The {expected} tokenizer must define a beginning-of-sequence token')
+        attention = {'text_config': 'sdpa', 'audio_config': 'eager'} if expected == 'gemma4' else 'sdpa'
         self.model = LOADERS[expected].from_pretrained(
-            path, config=config, dtype=self.dtype, attn_implementation='sdpa', local_files_only=True,
+            path, config=config, dtype=self.dtype, attn_implementation=attention, local_files_only=True,
             use_safetensors=True,
         ).eval().to(self.device)
         self.vocab = self.model.config.get_text_config().vocab_size
@@ -112,7 +113,7 @@ class PromptOracle:
     """Cache exact output coordinates across losses, donors and groupings."""
 
     def __init__(self, model, original, choice_ids, gold, *, targets, cache_entries=16000,
-                 full_cache_mib=256):
+                 full_cache_mib=256, frozen_top_ids=None):
         choice_ids = list(map(int, choice_ids))
         self.model = model
         self.cache_entries = cache_entries
@@ -123,7 +124,11 @@ class PromptOracle:
         self.need_full = 'full_probability' in self.targets
         native = model.logits(np.asarray(original)[None, :])
         ordered = np.argsort(-native[0].cpu().numpy(), kind='stable')
-        self.top_ids = ordered[:128].tolist()
+        native_top = ordered[:128].tolist()
+        self.top_ids = native_top if frozen_top_ids is None else list(frozen_top_ids)
+        if (len(self.top_ids) != len(native_top) or len(set(self.top_ids)) != len(native_top)
+                or any(not 0 <= token < model.vocab for token in self.top_ids)):
+            raise ValueError('Frozen coordinates must be distinct token IDs from this vocabulary')
         self.top = torch.as_tensor(self.top_ids, dtype=torch.long, device=model.device)
         self.choices = torch.as_tensor(choice_ids, dtype=torch.long, device=model.device)
         self.choice_count = len(choice_ids)
@@ -146,10 +151,13 @@ class PromptOracle:
             constrained_prediction=constrained, constrained_correct=constrained == gold,
             unrestricted_prediction=int(ordered[0]), unrestricted_correct=int(ordered[0]) == self.gold_id,
             unrestricted_top1_probability=float(probs[ordered[0]]), gold_probability=float(probs[self.gold_id]),
-            top1_text=model.tokenizer.decode(int(ordered[0])), top_ids=self.top_ids,
+            top1_text=model.tokenizer.decode(int(ordered[0])), top_ids=native_top,
             top_probs=probs[ordered[:128]].tolist(),
             gold_log_odds=float(views['gold_log_odds'][0, 0]),
         )
+        if frozen_top_ids is not None:
+            self.native['reference_top_ids'] = self.top_ids
+            self.native['reference_top_probs'] = probs[self.top_ids].tolist()
 
     @staticmethod
     def key(row):

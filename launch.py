@@ -99,7 +99,7 @@ def supervise(args: argparse.Namespace, results: Path, lock) -> int:
                "--config", str(args.config.resolve()), "--data-dir", str(args.data_dir.resolve()),
                "--model-dir", str(args.model_dir.resolve()), "--results-dir", str(results),
                "--device", args.device, "--deadline-epoch", repr(deadline)]
-    for name in ("model", "dtype", "batch_size"):
+    for name in ("model", "dtype", "batch_size", "reference_run", "reference_limit", "scratch_dir"):
         if (value := getattr(args, name)) is not None:
             command.extend(["--" + name.replace("_", "-"), str(value)])
     state = {
@@ -194,6 +194,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--device", choices=("auto", "cpu", "cuda", "mps"), default="auto")
     parser.add_argument("--dtype", choices=("auto", "float16", "bfloat16", "float32"))
     parser.add_argument("--batch-size", type=int)
+    parser.add_argument("--reference-run", type=Path, help="Reuse a completed run's inputs for full-width matching")
+    parser.add_argument("--reference-limit", type=int, help="Pilot on the first prompts from the reference run")
+    parser.add_argument("--scratch-dir", type=Path, help="Local scratch space for full-width component spill")
     parser.add_argument("--hours", type=float, default=14.0, help="Deadline in hours, up to 24")
     args = parser.parse_args(argv)
     results = args.results_dir.resolve()

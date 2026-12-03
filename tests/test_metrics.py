@@ -3,6 +3,7 @@ import json
 import numpy as np
 import pytest
 
+import metrics
 from metrics import score_reconstruction
 
 
@@ -56,3 +57,19 @@ def test_bernoulli_event_and_malformed_probability():
     assert scores['original_target_true_mean'] == 0.75
     with pytest.raises(ValueError, match='sum to one'):
         score_reconstruction([[0.5, 0.6]], [[0.2, 0.8]], kind='probability')
+
+
+def test_wide_simplex_matches_sort_for_signed_outputs_and_falls_back(monkeypatch):
+    rng = np.random.default_rng(42)
+    long_tail = rng.normal(3e-7, 7e-7, 248_320)
+    long_tail[:3] = [.81, .10, .02]
+    signed = rng.uniform(-5, .03, 8192)
+    peaks = np.resize([-99., 10., -12., 1e-12], 4096)
+    rows = (long_tail, signed, peaks, -np.ones(4096))
+    actual = [metrics._simplex(row) for row in rows]
+    monkeypatch.setattr(metrics, '_active_simplex_threshold', lambda row: None)
+    expected = [metrics._simplex(row) for row in rows]
+    for candidate, sorted_projection in zip(actual, expected, strict=True):
+        assert candidate.min() >= 0
+        assert candidate.sum() == pytest.approx(1, abs=1e-12)
+        np.testing.assert_allclose(candidate, sorted_projection, rtol=1e-7, atol=2e-9)

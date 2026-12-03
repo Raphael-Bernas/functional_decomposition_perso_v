@@ -1,6 +1,7 @@
 from itertools import product
 
 import numpy as np
+import pytest
 
 from lattice import run_search
 
@@ -97,3 +98,53 @@ def test_full_support_reconstructs_fresh_vector_outputs_and_shift_preserves_term
     unshifted_terms = {term['mask']: term['contribution'] for term in out['native']['all_terms']}
     shifted_terms = {term['mask']: term['contribution'] for term in shifted['native']['all_terms']}
     assert unshifted_terms == shifted_terms
+
+
+@pytest.mark.parametrize('exhaustive', (True, False))
+def test_spill_matches_in_memory_search_and_heldout(tmp_path, exhaustive):
+    rng = np.random.default_rng(42)
+    anchors = rng.integers(0, 5, size=(9, 4))
+    holdout = rng.integers(0, 5, size=(7, 4))
+    groups = [(i,) for i in range(4)]
+
+    def evaluate(rows):
+        a, b, c, d = rows.T.astype(np.float32)
+        return np.column_stack((a*b*c*d, a+d, b*c, a*c - b*d, c-d)) / np.float32(7)
+
+    options = dict(holdout=holdout, epsilon=.01, reference_cutoff=not exhaustive, exhaustive=exhaustive,
+                   collect_details=True, return_arrays=True, focus_indices=[2, 4], projection_indices=[2, 3])
+    expected = run_search(anchors, groups, evaluate, **options)
+    spill = run_search(anchors, groups, evaluate, **options, max_component_bytes=1, spill_directory=tmp_path)
+    assert spill['status'] == expected['status']
+    assert spill['support'] == expected['support']
+    for split in ('anchor', 'holdout'):
+        for field in ('truth', 'prediction'):
+            np.testing.assert_array_equal(spill[f'{split}_{field}'], expected[f'{split}_{field}'])
+    for key in ('training', 'orders', 'native'):
+        assert spill[key] == expected[key]
+    for key in ('orders', 'checkpoints', 'projected', 'r2', 'focused_outputs', 'unique_queries'):
+        assert spill['holdout'][key] == expected['holdout'][key]
+    assert [{k: v for k, v in row.items() if k != 'seconds'} for row in spill['trace']] == [
+        {k: v for k, v in row.items() if k != 'seconds'} for row in expected['trace']]
+    retained = len(spill['support']) - 1
+    assert spill['component_spill']['search'] == dict(
+        components=retained, arrays=retained*2, bytes=retained*2*len(anchors)*5*4)
+    assert spill['component_spill']['holdout'] == dict(
+        components=retained, arrays=retained, bytes=retained*len(holdout)*5*4)
+    assert not list(tmp_path.iterdir())
+    capped = run_search(anchors, groups, evaluate, **options, max_component_bytes=1)
+    assert capped['status'] == 'memory_budget'
+
+
+def test_spill_cleanup_when_progress_callback_raises(tmp_path):
+    anchors = np.array([[0, 0], [1, 2], [4, 6]])
+
+    def stop_after_spilling(event):
+        if event['retained_nodes'] == 2:
+            assert list(tmp_path.glob('*/0.bin'))
+            raise RuntimeError('interrupted by consumer')
+
+    with pytest.raises(RuntimeError, match='interrupted by consumer'):
+        run_search(anchors, [(0,), (1,)], lambda rows: rows[:, 0] * rows[:, 1],
+                   max_component_bytes=1, spill_directory=tmp_path, on_step=stop_after_spilling)
+    assert not list(tmp_path.iterdir())
