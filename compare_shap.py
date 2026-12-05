@@ -14,6 +14,7 @@ import numpy as np
 
 SHAPIQ_VERSION = '1.4.1'
 INDICES = {'shapiq_ksii': 'k-SII', 'shapiq_fsii': 'FSII'}
+SAMPLED_KSII = ('shapiq_kernel', 'shapiq_svarm')
 
 
 class UnidentifiableDesign(ValueError):
@@ -136,10 +137,11 @@ def fit_shapiq(method, n_groups, order, game, *, budget=None, seed=0):
 
     `game(bool_masks)` returns [coalitions, ...] values. Returns integer
     support masks, coefficients [terms, ...], and timing/evaluation metadata.
-    Set budget to None for complete enumeration. The sampled FSII arm rejects
-    unidentifiable budgets/designs before evaluating the model.
+    Set budget to None for either exact index, or choose an explicit budget
+    for KernelSHAP-IQ and SVARM-IQ. The sampled regression arms reject a
+    rank-deficient design before evaluating the model.
     """
-    if method not in INDICES or not 1 <= order <= n_groups:
+    if method not in (*INDICES, *SAMPLED_KSII) or not 1 <= order <= n_groups:
         raise ValueError('Choose a supported shapiq index and an order between 1 and n_groups')
     from importlib.metadata import version
 
@@ -150,14 +152,21 @@ def fit_shapiq(method, n_groups, order, game, *, budget=None, seed=0):
     from shapiq.game_theory import MoebiusConverter
 
     after_import = perf_counter()
-    if budget is None or budget >= (1 << n_groups):
+    if method in SAMPLED_KSII:
+        from compare_shap_sampled import fit_sampled_ksii
+
+        if budget is None or not 2 <= budget <= (1 << n_groups):
+            raise ValueError('Sampled k-SII requires a budget between two and the cube size')
+        support, coefficients, info = fit_sampled_ksii(
+            method, game, n_groups, order, budget, seed, shapiq, _values)
+    elif budget is None or budget >= (1 << n_groups):
         support, coefficients, info = _exact(game, n_groups, order, INDICES[method], shapiq, MoebiusConverter)
     elif method == 'shapiq_fsii':
         support, coefficients, info = _sample_fsii(game, n_groups, order, budget, seed, shapiq)
     else:
         raise UnidentifiableDesign('This exact k-SII arm requires the complete coalition grid')
     stop = perf_counter()
-    info.update(index=INDICES[method], order=order, version=SHAPIQ_VERSION,
+    info.update(index=INDICES.get(method, 'k-SII'), order=order, version=SHAPIQ_VERSION,
                 import_seconds=after_import - start, fit_seconds=stop - after_import - info['game_seconds'],
                 total_seconds=stop - start)
     return support, coefficients, info

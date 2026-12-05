@@ -10,7 +10,26 @@ from lattice import run_search, submasks
 from metrics import score_reconstruction
 
 
-METHODS = ('lattice', 'shapiq_ksii', 'shapiq_fsii', 'sobol', 'shapiq_fsii_sampled')
+METHODS = ('lattice', 'shapiq_ksii', 'shapiq_fsii', 'sobol', 'shapiq_fsii_sampled',
+           'shapiq_kernel', 'shapiq_svarm')
+EXACT_INDEX = {'shapiq_ksii': 'shapiq_ksii', 'shapiq_fsii': 'shapiq_fsii',
+               'shapiq_fsii_sampled': 'shapiq_fsii', 'shapiq_kernel': 'shapiq_ksii',
+               'shapiq_svarm': 'shapiq_ksii'}
+
+
+def attach_index_errors(rows):
+    """Compare native winning-token coefficients to their matching exact Shapley index."""
+    indexed = {(r['method'], r['order']): r for r in rows if r.get('status') == 'ok'}
+    for (method, order), row in indexed.items():
+        reference = indexed.get((EXACT_INDEX.get(method), order))
+        if reference is None or 'local_terms' not in row or 'local_terms' not in reference:
+            continue
+        exact = {tuple(t['groups']): t['value'] for t in reference['local_terms']}
+        approximate = {tuple(t['groups']): t['value'] for t in row['local_terms']}
+        if exact and exact.keys() == approximate.keys():
+            residual = np.array([approximate[mask] - value for mask, value in exact.items()])
+            row.update(index_rmse=float(np.sqrt(np.mean(residual**2))),
+                       index_mae=float(np.mean(np.abs(residual))))
 
 
 def selector_bits(masks, d):
@@ -53,8 +72,13 @@ def lottery(d, rng):
 def score(truth, predicted):
     if not truth.size:
         return {}
-    return score_reconstruction(truth.reshape(-1, 129), predicted.reshape(-1, 129),
-                                kind='probability', decision_indices=range(128))
+    actual = truth.reshape(-1,129)
+    stats = score_reconstruction(actual, predicted.reshape(-1, 129),
+                                 kind='probability', decision_indices=range(128))
+    # A mean of identical floating point values can differ from the input by an ulp.
+    if np.all(actual == actual[0]):
+        stats['r2'] = None
+    return stats
 
 
 def interior_score(truth, predicted, masks, d):
@@ -64,13 +88,24 @@ def interior_score(truth, predicted, masks, d):
         weights = [1/(comb(d, s)*s*(d-s)) for s in sizes]
         squared = np.square(truth-predicted).mean(axis=(1,2))
         result['shapley_weighted_rmse'] = float(np.sqrt(np.average(squared,weights=weights)))
+        # Variation caused by changing the included groups within each recipient sentence.
+        centered = truth - truth.mean(axis=0,keepdims=True)
+        within_ss = np.square(centered).sum()
+        varying = within_ss > 0 and np.any(truth != truth[:1])
+        result['within_recipient_r2'] = float(1 - np.square(truth-predicted).sum()/within_ss) if varying else None
     return result
 
 
 def sampled_budget(d, order):
-    """Use half the cube, increasing it as needed to identify the requested polynomial."""
+    """Common budget for the sampled methods, with headroom for both regressions."""
     columns = sum(comb(d, j) for j in range(order+1))
-    return min((1 << d)-1, max((1 << d)//2, columns+4))
+    budget = max((1 << d)//2, columns+4)
+    if 2 <= order <= d//2:
+        # KernelSHAP-IQ first spends many coalition rows on the symmetric boundary.
+        boundary = 2 * sum(comb(d,j) for j in range(order))
+        extra_columns = comb(d,order) - comb(d,order-1)
+        budget = max(budget, boundary + 2*extra_columns + 4)
+    return min((1 << d)-1, budget)
 
 
 def factorial_audit(native_cube, support, coefficients, strongest, method):
@@ -100,7 +135,7 @@ def factorial_audit(native_cube, support, coefficients, strongest, method):
                 strongest_contrast_sign_agreement=agrees)
 
 
-def fit_method(method, order, game, probe_masks, search, seed):
+def fit_method(method, order, game, probe_masks, search, seed, coalition_budget=None):
     """Time one independent order fit. Truth gathering and diagnostics run outside this interval."""
     from compare_shap import fit_shapiq
 
@@ -125,9 +160,11 @@ def fit_method(method, order, game, probe_masks, search, seed):
         keep = np.array([int(m).bit_count() <= order for m in all_masks])
         support, values = all_masks[keep], coefficients[keep]
     else:
-        sampled = method == 'shapiq_fsii_sampled'
-        support, values, info = fit_shapiq('shapiq_fsii' if sampled else method, d, order, game,
-                                           budget=sampled_budget(d,order) if sampled else n, seed=seed)
+        sampled = method in ('shapiq_fsii_sampled', 'shapiq_kernel', 'shapiq_svarm')
+        budget = min(n,coalition_budget) if coalition_budget else max(2,sampled_budget(d,order))
+        backend = 'shapiq_fsii' if method == 'shapiq_fsii_sampled' else method
+        support, values, info = fit_shapiq(backend, d, order, game,
+                                           budget=budget if sampled else n, seed=seed)
         support = np.asarray(support, dtype=int)
     fit_seconds = perf_counter() - start
     if method == 'sobol':
@@ -149,7 +186,8 @@ def fit_method(method, order, game, probe_masks, search, seed):
 
 
 def evaluate_condition(anchors, recipients, audit_anchors, groups, make_evaluator,
-                       timing_mode, batch_size, seed, checkpoint=None, completed=None):
+                       timing_mode, batch_size, seed, checkpoint=None, completed=None,
+                       coalition_budget=None):
     """Call make_evaluator(cold) to obtain a batching oracle and its local counter reader."""
     from compare_shap import UnidentifiableDesign
 
@@ -182,9 +220,17 @@ def evaluate_condition(anchors, recipients, audit_anchors, groups, make_evaluato
         if (method, order) in completed:
             rows.append(completed[method, order])
             continue
-        if method == 'shapiq_fsii_sampled' and order == d:
-            record(dict(method=method, order=order, status='saturates_full_grid'))
-            continue
+        if method == 'shapiq_fsii_sampled':
+            budget = min(coalition_budget or max(2,sampled_budget(d,order)), full+1)
+            if budget == full+1 or (order == d and coalition_budget is None):
+                status = 'saturates_full_grid'
+            elif budget < sum(comb(d,j) for j in range(order+1)):
+                status = 'insufficient_budget'
+            else:
+                status = None
+            if status:
+                record(dict(method=method, order=order, status=status))
+                continue
         evaluate, cost = make_evaluator(timing_mode == 'standalone' or cold_start)
         cold_start = False
         def search(k):
@@ -193,7 +239,7 @@ def evaluate_condition(anchors, recipients, audit_anchors, groups, make_evaluato
         game = DonorGame(anchors, recipients, groups, evaluate)
         try:
             support, values, predicted, measured = fit_method(
-                method, order, game, masks, search, seed % (2**32))
+                method, order, game, masks, search, seed % (2**32), coalition_budget)
         except UnidentifiableDesign:
             record(dict(method=method, order=order, status='rank_deficient'))
             continue
@@ -217,4 +263,6 @@ def evaluate_condition(anchors, recipients, audit_anchors, groups, make_evaluato
             mean_matched_size_removal=float(impacts.mean()) if strongest else None,
             removal_candidates=len(removals),
             **factorial_audit(native_audit, support, focus, strongest, method)))
-    return dict(rows=rows, probe_masks=masks, truth_cost=audit, donor_redraw_error=score(fresh[:-1,1:],same[:-1,1:]))
+    attach_index_errors(rows)
+    return dict(rows=rows, probe_masks=masks, truth_cost=audit, native_audit_cube=native_audit.tolist(),
+                donor_redraw_error=score(fresh[:-1,1:],same[:-1,1:]))

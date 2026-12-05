@@ -16,9 +16,14 @@ def test_comparison_resumes_each_method_and_writes_final_report(tmp_path, monkey
     import assets
     import compare
     import compare_game
+    import compare_interpreto
     import dataset
     import model
     import run as persistence
+
+    # This scheduler test runs offline. The Interpreto integration is tested against its wheel separately.
+    monkeypatch.setattr(compare_interpreto, 'prepare_interpreto', lambda: None)
+    monkeypatch.setattr(compare_interpreto, 'write_interpreto_report', lambda *args, **kwargs: None)
 
     class TinyTokenizer:
         @staticmethod
@@ -117,7 +122,8 @@ def test_comparison_resumes_each_method_and_writes_final_report(tmp_path, monkey
     content = json.loads(jobs[0].read_text())
     assert len(content['rows']) == len(compare_game.METHODS)*3
     assert len({(row['method'],row['order']) for row in content['rows']})==len(content['rows'])
-    assert any(row==saved for row in content['rows'])
+    persisted = next(row for row in content['rows'] if (row['method'],row['order'])==(saved['method'],saved['order']))
+    assert all(persisted[k]==v for k,v in saved.items())
     assert (out/'report'/'report.pdf').read_bytes().startswith(b'%PDF')
     # Resume in the crash window after final job commit and before scratch cleanup.
     partials[0].parent.mkdir(parents=True)

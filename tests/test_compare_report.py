@@ -151,3 +151,79 @@ def test_all_five_runtime_panel_ranks_only_orders_where_the_sampled_fit_succeede
     assert by_threshold[2]['fastest_median_including_ties']
     assert by_threshold[2]['fraction_fastest_meeting_threshold_including_ties'] == 0
     assert by_threshold[5]['fraction_fastest_meeting_threshold_including_ties'] == 1
+
+
+def test_reconstruction_pairs_both_backgrounds_and_preserves_negative_r2():
+    from compare_report import reconstruction_rows
+
+    job = checkpoint('first')
+    for row in job['index'].values():
+        row['scores'] = dict(r2=.90)
+    job['index']['lattice', 2]['fresh_scores']['r2'] = -.1
+    job['donor_redraw_error'] = dict(r2=.70)
+    missing = checkpoint('undefined-fit-r2')
+    rows = {r['method']:r for r in reconstruction_rows([job,missing]) if r['panel']=='main'}
+    assert rows['lattice']['matched_conditions'] == 1
+    assert rows['lattice']['negative_fresh_r2_count'] == 1
+    assert rows['lattice']['median_exact_fit_vs_fresh_r2'] == .70
+    assert rows['sobol']['median_paired_fresh_r2_gain_vs_reference'] == pytest.approx(.90)
+    assert rows['sobol']['median_fit_donor_r2'] == .90
+
+
+def test_extended_methods_get_a_matched_ksii_panel_and_legacy_coverage_stays_accurate():
+    from compare_report import SAMPLED_KSII, coverage_rows, reconstruction_rows
+
+    job = checkpoint('first')
+    job.update(group_count=3, status='complete')
+    plan = dict(cases=['first'],laws=['coherent'],groupings=['position'])
+    assert 'shapiq_svarm' not in {r['method'] for r in coverage_rows([job],plan)}
+    for name in SAMPLED_KSII:
+        job['index'][name, 2] = dict(scores=dict(r2=.9), fresh_scores=dict(r2=.8))
+    rows = [r for r in reconstruction_rows([job]) if r['panel']=='sampled_ksii']
+    assert {r['method'] for r in rows} == set(SAMPLED_KSII)
+    assert {r['reference_method'] for r in rows} == {'shapiq_ksii'}
+
+
+def test_r2_uncertainty_is_a_difference_on_the_native_r2_scale():
+    from compare_report import prompt_uncertainty
+
+    jobs = [checkpoint('first'), checkpoint('second')]
+    for job in jobs:
+        job['index']['lattice',2].update(scores=dict(r2=.7),fresh_scores=dict(r2=.0))
+        job['index']['sobol',2].update(scores=dict(r2=.8),fresh_scores=dict(r2=-.2))
+    rows = {r['metric']:r for r in prompt_uncertainty(jobs,resamples=30) if r['method']=='sobol'}
+    assert rows['same_bank_r2_difference']['estimate'] == pytest.approx(.1)
+    assert rows['fresh_r2_difference']['estimate'] == pytest.approx(-.2)
+    assert rows['fresh_r2_difference']['ci95_high'] == pytest.approx(-.2)
+
+
+def test_runtime_at_required_r2_uses_higher_scores_and_equalities():
+    from compare_report import runtime_targets
+
+    job = checkpoint('first')
+    for row in job['index'].values():
+        row['runtime_with_setup'] = 1.
+    job['index']['lattice',2]['fresh_scores']['r2'] = .90
+    results = [r for r in runtime_targets([job], 'fresh_r2') if r['panel']=='main' and r['law']=='all']
+    rows = {(r['method'],r['fresh_r2_threshold']):r for r in results}
+    assert rows['lattice',.90]['fraction_meeting_threshold'] == 1
+    assert rows['sobol',.90]['fraction_meeting_threshold'] == 0
+    assert rows['lattice',.95]['conditions_any_method_meets_threshold'] == 0
+
+
+def test_r2_heatmap_uses_full_pairing_then_labels_maximum_shared_subset():
+    import numpy as np
+    from compare_report import matched_r2_grid
+
+    methods = ('lattice','shapiq_ksii','shapiq_kernel')
+    def case(name, values):
+        return dict(case_id=name, index={(method,k):dict(scores={'r2':v},fresh_scores={'r2':v-.2})
+                                         for k, entries in values.items() for method,v in entries.items()})
+    a = case('a',{1:dict(zip(methods,(.4,.6,.7))),2:{'lattice':0,'shapiq_ksii':-.2}})
+    b = case('b',{1:{'lattice':1,'shapiq_ksii':1},2:{'lattice':-.4,'shapiq_ksii':-.6}})
+    c = case('c',{2:{'lattice':.5,'shapiq_kernel':.9}})
+    cells,cols = matched_r2_grid([a,b,c],methods,[1,2,3])
+    assert cols == [(1,1,False),(2,2,True),(0,0,False)]
+    np.testing.assert_allclose(cells[0,:,0], [.4,.6,.7])
+    np.testing.assert_allclose(cells[1,:2,1], [-.4,-.6])
+    assert np.isnan(cells[:,2,1]).all() and np.isnan(cells[:,:,2]).all()

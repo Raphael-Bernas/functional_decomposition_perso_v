@@ -57,3 +57,36 @@ def test_sampled_fsii_uses_one_game_call_shared_across_output_coordinates():
     with pytest.raises(UnidentifiableDesign, match='at least'):
         fit_shapiq('shapiq_fsii', n, k, game, budget=5)
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize('method,cls', [('shapiq_kernel', shapiq.KernelSHAPIQ), ('shapiq_svarm', shapiq.SVARMIQ)])
+def test_sampled_ksii_vector_matches_official_nonadditive_single_output_fits(method, cls):
+    n = 6
+    seed = 8
+    values = np.random.default_rng(202).normal(size=(1 << n, 2, 2))
+    values[:, 1, 0] = 2.
+    for k in range(1, 6):
+        budget = (32, 32, 61, 61, 63)[k-1]
+        calls = []
+
+        def game(masks):
+            calls.append(_mask_id(masks))
+            return values[calls[-1]]
+
+        masks, coefs, info = fit_shapiq(method, n, k, game, budget=budget, seed=seed)
+        assert info['coalitions'] == budget and len(calls) == 1
+        assert calls[0].tolist() == info['sampled_masks']
+        groups = [tuple(i for i in range(n) if mask & (1 << i)) for mask in masks]
+        for recipient, channel in np.ndindex(2, 2):
+            native = cls(n=n, max_order=k, index='k-SII', random_state=seed).approximate(
+                budget, lambda coalitions: values[_mask_id(coalitions), recipient, channel],
+            )
+            np.testing.assert_allclose(coefs[:, recipient, channel], [native[g] for g in groups],
+                                       rtol=2e-6, atol=2e-6, err_msg=f'{method} order {k}')
+
+
+def test_kernel_rejects_an_unidentified_stage_before_querying_language_model():
+    def game(_):
+        pytest.fail('A rank-deficient design should not query the model')
+    with pytest.raises(UnidentifiableDesign, match='degree 2'):
+        fit_shapiq('shapiq_kernel', 4, 2, game, budget=8, seed=0)

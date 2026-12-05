@@ -25,22 +25,33 @@ METHODS = {
     'shapiq_ksii': ('k-SII', 'K', '#39856a'),
     'sobol': ('Sobol', 'S', '#855e9a'),
     'shapiq_fsii_sampled': ('Sampled F-SII', 'A', '#a84864'),
+    'shapiq_kernel': ('KernelSHAP-IQ', 'R', '#93581e'),
+    'shapiq_svarm': ('SVARM-IQ', 'V', '#3853a0'),
 }
 CORE = tuple(METHODS)[:4]
 SAMPLED = ('shapiq_fsii', 'shapiq_fsii_sampled')
-PANELS = {'main': CORE, 'sampled': SAMPLED, 'all_five': tuple(METHODS)}
+SAMPLED_KSII = ('shapiq_ksii', 'shapiq_kernel', 'shapiq_svarm')
+ORIGINAL_FIVE = (*CORE, 'shapiq_fsii_sampled')
+PANELS = {'main': CORE, 'sampled': SAMPLED, 'all_five': ORIGINAL_FIVE,
+          'sampled_ksii': SAMPLED_KSII, 'all_reconstructors': tuple(METHODS)}
 # Each entry is (checkpoint field path, scaling for display, standalone timing).
 METRICS = {
     'fresh_tv_pct': (('fresh_scores', 'total_variation'), 100, False),
     'fresh_r2': (('fresh_scores', 'r2'), 1, False),
+    'fresh_within_recipient_r2': (('fresh_scores', 'within_recipient_r2'), 1, False),
+    'fresh_rmse': (('fresh_scores', 'rmse'), 1, False),
+    'fresh_top5_overlap_pct': (('fresh_scores', 'top5_overlap'), 100, False),
     'fresh_mae': (('fresh_scores', 'mae'), 1, False),
     'fresh_weighted_rmse': (('fresh_scores', 'shapley_weighted_rmse'), 1, False),
     'fresh_winner_agreement_pct': (('fresh_scores', 'winner_agreement'), 100, False),
     'fresh_hellinger': (('fresh_scores', 'hellinger'), 1, False),
     'fresh_js_nats': (('fresh_scores', 'js_divergence_nats'), 1, False),
     'same_bank_r2': (('scores', 'r2'), 1, False),
+    'same_bank_within_recipient_r2': (('scores', 'within_recipient_r2'), 1, False),
+    'same_bank_rmse': (('scores', 'rmse'), 1, False),
     'same_bank_tv_pct': (('scores', 'total_variation'), 100, False),
     'endpoint_tv_pct': (('endpoint_scores', 'total_variation'), 100, False),
+    'edited_row_model_endpoint_r2': (('endpoint_scores', 'r2'), 1, False),
     'runtime_s': (('runtime_seconds',), 1, True),
     'setup_s': (('setup_seconds',), 1, True),
     'runtime_with_setup_s': (('runtime_with_setup',), 1, True),
@@ -57,6 +68,8 @@ METRICS = {
     'unique_model_inputs': (('unique_inputs',), 1, False),
     'queried_coalitions': (('coalitions_requested',), 1, False),
     'term_count': (('terms_count',), 1, False),
+    'index_rmse': (('index_rmse',), 1, False),
+    'index_mae': (('index_mae',), 1, False),
 }
 LAW_ORDER = ('coherent', 'mask', 'uniform', 'zipf')
 GROUP_ORDER = ('position', 'syntax', 'agreed', 'frequency', 'word', 'token_id',
@@ -142,11 +155,13 @@ def prompt_uncertainty(jobs, resamples=4000, seed=917726):
     """Pool within-prompt paired contrasts and resample prompts within task."""
     rng = np.random.default_rng(seed)
     groups = defaultdict(lambda: defaultdict(list))
+    labels = {'fresh_tv_pct':'fresh_tv_difference_pp', 'runtime_s':'standalone_geometric_runtime_ratio',
+              'same_bank_r2':'same_bank_r2_difference', 'fresh_r2':'fresh_r2_difference'}
     for job in jobs:
         for method, order in job['index']:
             if method == 'lattice':
                 continue
-            for metric in ('fresh_tv_pct', 'runtime_s'):
+            for metric in labels:
                 values = matched_values(job, order, ('lattice', method), metric)
                 if values is None:
                     continue
@@ -165,7 +180,7 @@ def prompt_uncertainty(jobs, resamples=4000, seed=917726):
         mean = sum(np.sum(v) for v in by_task.values()) / len(prompts)
         is_ratio = metric == 'runtime_s'
         row = dict(order=order, method=method, reference='lattice',
-                   metric='standalone_geometric_runtime_ratio' if is_ratio else 'fresh_tv_difference_pp',
+                   metric=labels[metric],
                    estimate=float(np.exp(mean) if is_ratio else mean),
                    matched_prompts=len(prompts), matched_conditions=sum(map(len,prompts.values())),
                    prompts_by_task=json.dumps({t:len(v) for t,v in by_task.items()},sort_keys=True),
@@ -182,29 +197,33 @@ def prompt_uncertainty(jobs, resamples=4000, seed=917726):
         yield row
 
 
-def runtime_targets(jobs):
-    """Fresh TV attainment and setup-inclusive elapsed time on the same standalone jobs."""
+def runtime_targets(jobs, metric='fresh_tv_pct'):
+    """Compare setup-inclusive time at a prespecified fresh-donor fidelity threshold."""
+    if metric not in ('fresh_tv_pct','fresh_r2'):
+        raise ValueError(f'Unsupported runtime target {metric}')
+    measure_r2 = metric == 'fresh_r2'
     groups = defaultdict(list)
     for job in jobs:
         for panel, methods in PANELS.items():
             for order in sorted({k for _,k in job['index']}):
-                tv = matched_values(job, order, methods, 'fresh_tv_pct')
+                scores = matched_values(job, order, methods, metric)
                 elapsed = matched_values(job, order, methods, 'runtime_with_setup_s')
-                if tv is None or elapsed is None:
+                if scores is None or elapsed is None:
                     continue
                 for law, grouping in (('all','all'), (job['law'],job['grouping'])):
-                    groups[panel,order,law,grouping].append((job['case_id'],tv,elapsed))
+                    groups[panel,order,law,grouping].append((job['case_id'],scores,elapsed))
     for (panel,order,law,grouping), samples in sorted(groups.items()):
-        ids, errors, times = zip(*samples)
-        errors, times = np.asarray(errors),np.asarray(times)
+        ids, scores, times = zip(*samples)
+        scores, times = np.asarray(scores),np.asarray(times)
         medians = np.median(times,axis=0)
-        for threshold in (1,2,5):
-            reached = errors <= threshold
+        threshold_key = 'fresh_r2_threshold' if measure_r2 else 'fresh_tv_threshold_pct'
+        for threshold in ((.8,.9,.95) if measure_r2 else (1,2,5)):
+            reached = scores >= threshold if measure_r2 else scores <= threshold
             best = np.where(reached,times,np.inf).min(axis=1,keepdims=True)
             winners = reached & np.isclose(times,best,rtol=1e-9,atol=1e-9)
             for i, method in enumerate(PANELS[panel]):
                 yield dict(panel=panel,order=order,law=law,grouping=grouping,method=method,
-                           fresh_tv_threshold_pct=threshold,matched_prompts=len(set(ids)),
+                           **{threshold_key:threshold},matched_prompts=len(set(ids)),
                            matched_conditions=len(ids),conditions_meeting_threshold=int(reached[:,i].sum()),
                            fraction_meeting_threshold=float(reached[:,i].mean()),
                            conditions_any_method_meets_threshold=int(reached.any(axis=1).sum()),
@@ -217,6 +236,8 @@ def coverage_rows(jobs, plan):
     """Partition scheduled prompt conditions by observed order/method outcome."""
     completed = {(job['case_id'],job['law'],job['grouping']):job for job in jobs}
     scheduled = set(product(plan.get('cases',()),plan.get('laws',()),plan.get('groupings',()))) | set(completed)
+    observed_methods = {name for job in jobs for name, _ in job['index']}
+    methods = plan.get('methods') or [name for name in METHODS if name in observed_methods or name in ORIGINAL_FIVE]
     totals, saved = Counter(), Counter()
     by_status = defaultdict(Counter)
     for key in sorted(scheduled):
@@ -225,7 +246,7 @@ def coverage_rows(jobs, plan):
         job = completed.get(key)
         totals[cell] += 1
         saved[cell] += int(job is not None)
-        for order,method in product(range(1,6),METHODS):
+        for order,method in product(range(1,6),methods):
             row = job['index'].get((method,order),{}) if job else {}
             if job is None:
                 status = 'pending_condition'
@@ -253,6 +274,97 @@ def coverage_rows(jobs, plan):
                    standalone_time_available=int(counts['standalone']))
 
 
+def reconstruction_rows(jobs):
+    """Compare both R² scores on exactly the same conditions at each order."""
+    for panel, methods in PANELS.items():
+        for order in range(1, 6):
+            samples = []
+            for job in jobs:
+                fit = matched_values(job, order, methods, 'same_bank_r2')
+                fresh = matched_values(job, order, methods, 'fresh_r2')
+                if fit is not None and fresh is not None:
+                    samples.append((job, fit, fresh))
+            if not samples:
+                continue
+            fit_values = np.array([s[1] for s in samples])
+            fresh_values = np.array([s[2] for s in samples])
+            redraw = [s[0].get('donor_redraw_error', {}).get('r2') for s in samples]
+            for i, method in enumerate(methods):
+                yield dict(panel=panel, order=order, method=method, reference_method=methods[0],
+                           matched_conditions=len(samples), matched_prompts=len({s[0]['case_id'] for s in samples}),
+                           median_fit_donor_r2=np.median(fit_values[:,i]),
+                           median_fresh_donor_r2=np.median(fresh_values[:,i]),
+                           median_exact_fit_vs_fresh_r2=np.median(redraw) if all(finite(v) for v in redraw) else None,
+                           median_paired_fresh_r2_gain_vs_reference=np.median(fresh_values[:,i]-fresh_values[:,0]),
+                           negative_fresh_r2_count=int((fresh_values[:,i] < 0).sum()))
+
+
+def matched_r2_grid(jobs, methods, orders):
+    """Prefer a full same-order match, otherwise the largest common set of methods."""
+    cells = np.full((2, len(methods), len(orders)), np.nan)
+    columns = []
+    for j, order in enumerate(orders):
+        samples = defaultdict(list)
+        for job in jobs:
+            values = {}
+            for i, method in enumerate(methods):
+                row = job['index'].get((method, order), {})
+                pair = row.get('scores',{}).get('r2'), row.get('fresh_scores',{}).get('r2')
+                if all(finite(v) for v in pair):
+                    values[i] = pair
+            if values:
+                samples[tuple(values)].append((job['case_id'],values))
+        if not samples:
+            columns.append((0,0,False))
+            continue
+        # A largest observed set has no observed strict superset. All jobs
+        # containing this set are therefore present in this one bucket.
+        used = min(samples, key=lambda group:(-len(group),-len(samples[group]),group))
+        selected = samples[used]
+        for i in used:
+            cells[:,i,j] = np.median([v[i] for _,v in selected],axis=0)
+        columns.append((len(selected),len({case for case,_ in selected}),len(used) < len(methods)))
+    return cells, columns
+
+
+def r2_heatmap(pdf, jobs, orders, methods, model, png):
+    cells, columns = matched_r2_grid(jobs, methods, orders)
+    if not methods or not orders:
+        return
+    fig, axes = plt.subplots(1,2,sharey=True,figsize=(12.1,4.0+.41*len(methods)))
+    fig.subplots_adjust(left=.16,right=.90,top=.81,bottom=.28,wspace=.10)
+    fig.suptitle(f'{model}  ·  Reconstruction R² by interaction order',x=.045,y=.96,ha='left',fontsize=17)
+    fig.text(.045,.882,'Cell values are median R². Both panels use the same cases and methods in each column.',fontsize=10)
+    palette = matplotlib.colormaps['RdBu'].copy()
+    palette.set_bad('#eeeeee')
+    norm = matplotlib.colors.Normalize(vmin=-1,vmax=1,clip=True)
+    labels = [str(k)+(' *' if partial else '')+f'\n{n} / {p}' for k,(n,p,partial) in zip(orders,columns)]
+    for ax, matrix, title in zip(axes,cells,('Fitting donors','Fresh donors')):
+        im = ax.imshow(matrix,cmap=palette,norm=norm,aspect='auto')
+        ax.set_title(title,fontsize=13,pad=9)
+        ax.set_xticks(range(len(orders)),labels,fontsize=10)
+        ax.set_yticks(range(len(methods)),[METHODS[name][0] for name in methods],fontsize=10)
+        ax.set_xlabel('Maximum order     /     conditions and prompts below each order',fontsize=9,labelpad=8)
+        ax.tick_params(length=0,pad=6)
+        ax.spines[:].set_visible(False)
+        for (row,col), value in np.ndenumerate(matrix):
+            if np.isfinite(value):
+                r,g,b,_ = palette(norm(value))
+                ink = 'white' if .299*r+.587*g+.114*b < .50 else '#111111'
+                label = (f'{value:.3f}' if abs(value) < 100 else f'{value:.1e}').replace('-','−')
+            else:
+                label,ink = '—','#636363'
+            ax.text(col,row,label,ha='center',va='center',fontsize=10,color=ink)
+    bar = fig.colorbar(im,cax=fig.add_axes([.925,.28,.014,.53]),ticks=[-1,0,1],extend='min')
+    bar.set_label('R²',fontsize=10)
+    footer = ('* Only a subset of methods shared a finite R². Dashes mark omitted methods.'
+              if any(c[2] for c in columns) else 'A dash marks an order with no eligible comparison.')
+    fig.text(.045,.080,footer+' The condition count can change with order.',fontsize=9)
+    fig.text(.045,.043,'R² = 1 is exact. R² = 0 matches the mean predictor. Colors saturate below −1 and labels show the measured value.',fontsize=9)
+    fig.savefig(png,dpi=150)
+    save_page(pdf,fig)
+
+
 def write_rows(path, rows):
     rows = list(rows)
     if rows:
@@ -267,7 +379,7 @@ def save_page(pdf, fig):
     plt.close(fig)
 
 
-def curves(pdf, jobs, orders, methods, panel_name, model, metrics=None):
+def curves(pdf, jobs, orders, methods, panel_name, model, metrics=None, *, save_png=None, note=None):
     metrics = metrics or [('fresh_r2', 'Fresh-donor interior R²'),
                ('fresh_tv_pct', 'Fresh-donor interior TV (%)'),
                ('runtime_s', 'Standalone fit + prediction (s)'),
@@ -297,7 +409,9 @@ def curves(pdf, jobs, orders, methods, panel_name, model, metrics=None):
         lines = []
         for j, method in enumerate(methods):
             label, _, color = METHODS[method]
-            lines += ax.plot(available, [v[j] for v in vals], '-o', ms=4, color=color, label=label)
+            series = {k:v[j] for k,v in zip(available,vals)}
+            lines += ax.plot(orders, [series.get(k, np.nan) for k in orders], marker=('o','s','^','x')[j % 4],
+                             ms=5, mfc='none', color=color, label=label)
         if metric in ('fresh_tv_pct','fresh_r2'):
             path, scale, _ = METRICS[metric]
             reference = [jobs[i].get('donor_redraw_error',{}).get(path[1]) for i in common]
@@ -306,17 +420,20 @@ def curves(pdf, jobs, orders, methods, panel_name, model, metrics=None):
                                     lw=1.1,label='Exact fit-bank game vs fresh donors')
         handles = lines
         n_prompts = len({jobs[i]['case_id'] for i in common})
-        ax.set_title(f'{title}\n{len(common)} conditions · {n_prompts} prompts', fontsize=11)
+        conditions = 'condition' if len(common) == 1 else 'conditions'
+        prompts = 'prompt' if n_prompts == 1 else 'prompts'
+        ax.set_title(f'{title}\n{len(common)} {conditions} · {n_prompts} {prompts}', fontsize=11)
     if handles:
         labels = [*handles, redraw] if redraw is not None else handles
         fig.legend(handles=labels, loc='upper left', bbox_to_anchor=(.05,.915),
                    ncol=len(labels), frameon=False, fontsize=10)
-    if methods == SAMPLED:
-        note = 'Same cases at each displayed order. The sampled budget increases when more coalitions are needed to identify the coefficients.'
-    else:
-        note = 'Each point is a median. Within each panel, the same prompt, law and grouping conditions enter every displayed order.'
-    fig.text(.06,.046,note,fontsize=9)
-    fig.text(.06,.024,'Fit + prediction time excludes setup. Setup-inclusive time adds the job setup once per method. Loading and reference scoring are excluded.', fontsize=9)
+    if note is None:
+        note = ('The sampled budget increases at higher orders to identify the coefficients.' if methods == SAMPLED
+                else 'Time includes fitting and prediction. Model loading and independent reference scoring are excluded.')
+    fig.text(.06,.055,'Each point is a median over the same prompt, law and grouping conditions at every displayed order in that panel.',fontsize=9)
+    fig.text(.06,.031,note, fontsize=9)
+    if save_png:
+        fig.savefig(save_png, dpi=150)
     save_page(pdf, fig)
 
 
@@ -327,12 +444,12 @@ def rankings(pdf, stats, order, model):
     laws = sorted({law for law, _ in cells})
     groups = sorted({group for _, group in cells})
     height = max(6, .48*len(groups)+2.4)
-    fig, axes = plt.subplots(1,2,figsize=(12.2,height))
-    fig.subplots_adjust(left=.17, right=.98, bottom=.12, top=1-1.42/height, wspace=.60)
+    fig, axes = plt.subplots(1,3,figsize=(15.4,height))
+    fig.subplots_adjust(left=.13, right=.98, bottom=.12, top=1-1.42/height, wspace=.57)
     fig.suptitle(f'{model}  ·  Order {order}', x=.05, ha='left', fontsize=17, y=.98)
     fig.text(.05,1-.65/height,'L = lattice     F = F-SII     K = k-SII     S = Sobol',fontsize=10)
-    for ax, metric, title in zip(axes, ('fresh_tv_pct','runtime_s'),
-                                 ('Lowest median fresh TV (%)', 'Fastest median standalone time (s)')):
+    for ax, metric, title in zip(axes, ('fresh_r2','fresh_tv_pct','runtime_s'),
+                                 ('Highest median fresh R²', 'Lowest median fresh TV (%)', 'Fastest median standalone time (s)')):
         colors = np.ones((len(groups),len(laws),4))
         labels = []
         for i, group in enumerate(groups):
@@ -341,7 +458,8 @@ def rankings(pdf, stats, order, model):
                 if not data:
                     labels.append((i,j,'—'))
                     continue
-                value = min(v['median'] for v in data.values())
+                pick = max if metric == 'fresh_r2' else min
+                value = pick(v['median'] for v in data.values())
                 winners = [name for name, v in data.items() if np.isclose(v['median'], value, atol=1e-9, rtol=1e-9)]
                 if len(winners) == 1:
                     rgb = np.array(matplotlib.colors.to_rgb(METHODS[winners[0]][2]))
@@ -357,7 +475,7 @@ def rankings(pdf, stats, order, model):
         ax.tick_params(length=0)
         ax.spines[:].set_visible(False)
     fig.text(.05,.042,'n counts distinct prompts shared by the four methods in each cell. Ties at numerical precision share a cell. A dash marks missing paired results.', fontsize=9)
-    fig.text(.05,.020,'TV and time can use different prompts. The CSV gives each method’s score, paired differences and the timing ratios.', fontsize=9)
+    fig.text(.05,.020,'The scored and timed prompt sets may differ. The CSV gives each method’s score, paired differences and timing ratios.', fontsize=9)
     save_page(pdf,fig)
 
 
@@ -381,9 +499,9 @@ def ordered_examples(jobs, limit):
         candidates = sorted(by_case[case], key=lambda j: (j['law'] != law, j['grouping'] != group,
                                                            j['law'],j['grouping']))
         for job in candidates:
-            # Prefer a direct comparison including sampled F-SII on the same sentence.
+            # Use the order showing the most methods on this same sentence.
             orders = sorted({k for _, k in job['index']}, key=lambda k: (
-                'local_terms' not in job['index'].get(('shapiq_fsii_sampled', k), {}),
+                -sum('local_terms' in job['index'].get((method, k), {}) for method in METHODS),
                 abs(k-3), k))
             for k in orders:
                 if all('local_terms' in job['index'].get((m,k),{}) for m in CORE):
@@ -535,6 +653,8 @@ def draw_gallery(tmp, gallery, natives, model, blind):
 
 
 def write_report(run_dir, output_dir=None, examples=36, *, blind=False):
+    from compare_game import attach_index_errors
+
     run_dir = Path(run_dir).resolve()
     out = Path(output_dir).resolve() if output_dir else run_dir/'report'
     if out.is_relative_to(Path(__file__).resolve().parent):
@@ -549,7 +669,9 @@ def write_report(run_dir, output_dir=None, examples=36, *, blind=False):
             j = read(file)
             j['index'] = {}
             j['path'] = file
-            for row in j.pop('rows'):
+            rows = j.pop('rows')
+            attach_index_errors(rows)
+            for row in rows:
                 if row['method'] not in METHODS:
                     continue
                 # Large interaction lists are needed only for the selected gallery cases.
@@ -595,12 +717,31 @@ def write_report(run_dir, output_dir=None, examples=36, *, blind=False):
             return out
         stats = summaries(jobs)
         write_rows(tmp/'coverage.csv',coverage_rows(jobs,plan))
+        write_rows(tmp/'reconstruction_by_order.csv',reconstruction_rows(jobs))
         write_csv(tmp/'comparisons.csv', stats)
         write_rows(tmp/'uncertainty.csv',prompt_uncertainty(jobs))
         write_rows(tmp/'runtime_targets.csv',runtime_targets(jobs))
+        write_rows(tmp/'runtime_r2_targets.csv',runtime_targets(jobs,'fresh_r2'))
         orders = sorted({k for j in jobs for _,k in j['index']})
         with PdfPages(tmp/'report.pdf') as pdf:
-            curves(pdf,jobs,orders,CORE,'Fidelity and cost',model)
+            reconstruction_metrics = [
+                ('same_bank_r2', 'Fit-donor reconstruction R²'),
+                ('fresh_r2', 'Fresh-donor reconstruction R²'),
+                ('fresh_rmse', 'Fresh-donor RMSE (probability per coordinate)'),
+                ('fresh_tv_pct', 'Fresh-donor total variation (%)'),
+            ]
+            observed = {method for j in jobs for method, _ in j['index']}
+            methods = [method for method in METHODS if method in plan.get('methods',observed)]
+            r2_heatmap(pdf,jobs,orders,methods,model,tmp/'r2_all_methods.png')
+            curves(pdf,jobs,orders,CORE,'Prediction reconstruction',model,reconstruction_metrics,
+                   save_png=tmp/'reconstruction.png',
+                   note='R² = 1 − squared error / variation around the channel means. One is perfect. Zero equals the mean predictor. R² can be negative.')
+            curves(pdf,jobs,orders,CORE,'Decision recovery and runtime',model,[
+                ('fresh_winner_agreement_pct','Winner recovered (%)'),
+                ('fresh_top5_overlap_pct','Overlap of five leading tokens (%)'),
+                ('runtime_s','Standalone fit + prediction (s)'),
+                ('model_rows','Standalone model inputs'),
+            ])
             curves(pdf,jobs,orders,CORE,'Local interventions and setup cost',model,[
                 ('strongest_removal_pp','Top-term removal · |focus probability change| (pp)'),
                 ('excess_removal_pp','Top-term change minus same-size mean (pp)'),
@@ -608,7 +749,18 @@ def write_report(run_dir, output_dir=None, examples=36, *, blind=False):
                 ('term_count','Interaction terms'),
             ])
             if any(k[0] == 'sampled' for k in stats):
-                curves(pdf,jobs,orders,SAMPLED,'Exact and sampled F-SII',model)
+                curves(pdf,jobs,orders,SAMPLED,'Exact and sampled F-SII',model,[
+                    *reconstruction_metrics[:2],
+                    ('index_rmse','Native winner coefficient RMSE vs exact F-SII'),
+                    ('runtime_s','Standalone fit + prediction (s)'),
+                ], note=(f"Sampled fits use a fixed nominal budget of {plan['coalition_budget']} coalitions."
+                         if plan.get('coalition_budget') is not None else None))
+            if any(k[0] == 'sampled_ksii' for k in stats):
+                curves(pdf,jobs,orders,SAMPLED_KSII,'Exact and sampled k-SII',model,[
+                    *reconstruction_metrics[:2],
+                    ('index_rmse','Native winner coefficient RMSE vs exact k-SII'),
+                    ('runtime_s','Standalone fit + prediction (s)'),
+                ])
             for k in orders:
                 rankings(pdf,stats,k,model)
         if gallery:

@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from compare_game import DonorGame, factorial_audit, fit_method, selector_bits
+from compare_game import METHODS, DonorGame, factorial_audit, fit_method, interior_score, sampled_budget, selector_bits
 from compare_sobol import sobol_coefficients
 from lattice import run_search
 
@@ -9,6 +9,21 @@ from lattice import run_search
 def model(rows):
     a, b = rows.T
     return np.stack((a + 3*a*b, b - 2*a*b), axis=1)
+
+
+def test_within_recipient_r2_distinguishes_between_recipient_information():
+    p = np.array([[.15,.85],[.25,.75]])
+    truth = np.zeros((2,2,129))
+    truth[:,:,0], truth[:,:,1] = p, 1-p
+    predicted = np.broadcast_to(truth.mean(axis=0), truth.shape)
+    stats = interior_score(truth, predicted, [1,2], 2)
+    assert stats['r2'] > .9
+    assert stats['within_recipient_r2'] == pytest.approx(0.)
+    assert interior_score(predicted,predicted,[1,2],2)['within_recipient_r2'] is None
+
+
+def test_six_group_sampling_plan_and_rank_headroom():
+    assert [sampled_budget(6,k) for k in range(1,6)] == [32,36,58,61,63]
 
 
 def test_donor_game_keeps_group_members_together():
@@ -78,13 +93,16 @@ def test_complete_condition_resume_preserves_paired_predictions():
         saved[row['method'],row['order']] = row
     args = (anchors,recipients,anchors.copy(),groups,make,'standalone',4,90)
     result = evaluate_condition(*args,checkpoint=checkpoint)
-    assert len(result['rows']) == len(saved) == 15
+    assert len(result['rows']) == len(saved) == 3*len(METHODS)
+    assert len(result['native_audit_cube']) == 8
     for row in result['rows']:
         if row['order']==3 and row['method'] in ('shapiq_ksii', 'shapiq_fsii', 'sobol'):
             assert row['fresh_scores']['total_variation'] < 1e-6, row['method']
         if row['method']=='lattice':
             # The order cap is an upper bound. The original search can stop sooner.
             assert row['status']=='ok' and 0 <= row['fresh_scores']['total_variation'] <= 1
+        if row['method'] in ('shapiq_ksii','shapiq_fsii'):
+            assert row['index_rmse'] == 0
     carry = dict(list(saved.items())[::2])
     resumed = evaluate_condition(*args,completed=carry)
     for row in resumed['rows']:

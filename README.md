@@ -2,7 +2,7 @@
 
 This study measures how well an empirical lattice search reconstructs the next-token output of Qwen3.5-0.8B, Gemma 4 E2B Instruct, or Llama 3.2 1B Instruct. It runs a separate search for each prompt and experimental condition. A prompt’s answer label is used to score the intact model and define selected output coordinates.
 
-For the top-128 comparison against shapiq and Sobol at interaction orders 1–5, see the [comparison study](COMPARISON.md).
+The [top-128 comparison](COMPARISON.md) measures reconstruction R² and runtime at maximum interaction orders 1–5 for the lattice, five shapiq arms, and exact Sobol ANOVA. It also compares Interpreto's first and total sensitivities with their exact values.
 
 ## Set up on the remote machine
 

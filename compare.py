@@ -53,6 +53,15 @@ def evaluator_factory(oracle, batch_size):
     return make
 
 
+def report(out, wheel=None):
+    import json
+    from compare_report import write_report
+    write_report(out)
+    if json.loads((out/'plan.json').read_text()).get('schema', 1) >= 2:
+        from compare_interpreto import write_interpreto_report
+        write_interpreto_report(out, wheel=wheel)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('model', choices=MODEL_NAMES)
@@ -61,7 +70,10 @@ def main():
     parser.add_argument('--run-dir', type=Path)
     parser.add_argument('--model-dir', type=Path)
     parser.add_argument('--lexicon-dir', type=Path)
-    parser.add_argument('--timing', choices=('panel','all'), default='panel')
+    parser.add_argument('--timing', choices=('panel','all','shared'), default='panel',
+                        help='Use shared for fidelity-only checks without standalone timings')
+    parser.add_argument('--coalition-budget', type=int,
+                        help='Fixed coalition-query budget for every sampled Shapley order (default varies by order)')
     parser.add_argument('--timing-per-task', type=int, default=2, choices=range(1,10),
                         metavar='1..9', help='Standalone timing prompts per dataset in the study (default 2)')
     parser.add_argument('--max-positions', type=int, default=PROFILE['max_positions'],
@@ -77,25 +89,29 @@ def main():
     args = parser.parse_args()
     args.model = get_model(args.model)
     args.work_dir = args.work_dir.resolve()
-    out = (args.run_dir or args.work_dir/'runs'/'interaction-comparison'/args.model.slug/args.profile).resolve()
+    out = (args.run_dir or args.work_dir/'runs'/'interaction-comparison-v2'/args.model.slug/args.profile).resolve()
     if args.status:
         state = out/'progress.json'
         print(state.read_text() if state.exists() else f'No progress recorded in {out}')
         return
     if args.report:
-        from compare_report import write_report
-        write_report(out)
+        report(out)
         return
     if out.is_relative_to(ROOT) or args.work_dir.is_relative_to(ROOT) or args.batch_size < 1:
         parser.error('Choose external result storage and a positive batch size')
     if not 0 < args.edit_fraction < 1:
         parser.error('--edit-fraction must be strictly between zero and one')
+    if args.coalition_budget is not None and args.coalition_budget < 2:
+        parser.error('--coalition-budget must allow at least the two endpoints')
     out.mkdir(parents=True, exist_ok=True)
     with (out/'.lock').open('a') as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             parser.error(f'A comparison already holds the run lock in {out}')
+        # Stage the small official sensitivity estimator before spending time on the LM.
+        from compare_interpreto import prepare_interpreto
+        wheel = prepare_interpreto()
         try:
             run(args, out)
         except (Exception, KeyboardInterrupt) as exc:
@@ -108,8 +124,7 @@ def main():
                              error=f'{type(exc).__name__}: {exc}', updated_epoch=time.time())
                 save_json(progress_file,state)
             raise
-    from compare_report import write_report
-    write_report(out)
+    report(out, wheel)
 
 
 def run(args, out):
@@ -119,7 +134,8 @@ def run(args, out):
     from threadpoolctl import threadpool_limits
     from adapter import ExperimentInterventions, wordnet_path
     from assets import prepare_data, prepare_model, checkpoint_info
-    from compare_game import evaluate_condition
+    from compare_game import evaluate_condition, METHODS
+    from compare_interpreto import VERSION as INTERPRETO_VERSION, WHEEL_SHA256
     from compare_shap import SHAPIQ_VERSION
     from dataset import load_examples, format_example, choice_token_ids, source_manifest
     from lattice import run_search
@@ -166,12 +182,17 @@ def run(args, out):
         # Alternate measurement modes early enough to estimate their different costs.
         shared = [ex for ex in examples if ex.stable_id not in timed]
         examples = timing_panel[:1] + shared[:1] + timing_panel[1:] + shared[1:]
+    if args.timing == 'shared':
+        timed = set()
     jobs_total = len(examples)*len(groups)*len(laws)
     bank_profile = dict(PROFILE, max_positions=args.max_positions, fraction=args.edit_fraction)
-    files = ('compare.py','compare_game.py','compare_sobol.py','compare_shap.py','lattice.py','metrics.py',
+    files = ('compare.py','compare_game.py','compare_sobol.py','compare_shap.py','compare_shap_sampled.py',
+             'compare_interpreto.py','lattice.py','metrics.py',
              'run.py','model.py','dataset.py','adapter.py','interventions.py','assets.py','models.py')
-    plan = dict(schema=1, profile=args.profile, model=spec.hub_id, checkpoint=fingerprint, seed=SEED,
+    plan = dict(schema=2, profile=args.profile, model=spec.hub_id, checkpoint=fingerprint, seed=SEED,
                 target=TARGET, banks=bank_profile, laws=list(laws), groupings=list(groups), orders=list(range(1,6)),
+                methods=list(METHODS), coalition_budget=args.coalition_budget,
+                interpreto={'version':INTERPRETO_VERSION, 'wheel_sha256':WHEEL_SHA256},
                 cases=[ex.stable_id for ex in examples], timing=args.timing, timed_panel=sorted(timed),
                 software=versions, sources=sources, wordnet=sha_file(wordnet_path()),
                 frequency=sha_file(data/'wikitext_train.parquet'), code={f:sha_file(ROOT/f) for f in files},
@@ -275,7 +296,8 @@ def run(args, out):
                             save_json(partial/f"{row['method']}-{row['order']}.json",row)
                             update(step,total)
                         result = evaluate_condition(restricted['anchors'],recipients,audit_bank,partition,make,
-                                                    mode,args.batch_size,seed_geometry,checkpoint=checkpoint,completed=completed)
+                                                    mode,args.batch_size,seed_geometry,checkpoint=checkpoint,completed=completed,
+                                                    coalition_budget=args.coalition_budget)
                         common.update(result,status='complete')
                     else:
                         common.update(status='no_editable_groups',rows=[])
