@@ -48,6 +48,15 @@ def test_gallery_rotates_donors_within_each_task():
         assert {job['law'] for job, order in selected if job['task'] == task} == set(laws)
 
 
+def test_gallery_prefers_an_order_where_all_five_fit():
+    job = checkpoint('a')
+    for method in CORE:
+        job['index'][method, 3] = dict(local_terms=[])
+    job['index']['shapiq_fsii_sampled', 2] = dict(local_terms=[])
+    job['index']['shapiq_fsii_sampled', 3] = dict(status='rank_deficient')
+    assert list(ordered_examples([job],1)) == [(job,2)]
+
+
 def test_prompt_uncertainty_pairs_before_resampling_and_suppresses_sparse_timing():
     from compare_report import prompt_uncertainty
 

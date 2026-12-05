@@ -381,8 +381,10 @@ def ordered_examples(jobs, limit):
         candidates = sorted(by_case[case], key=lambda j: (j['law'] != law, j['grouping'] != group,
                                                            j['law'],j['grouping']))
         for job in candidates:
-            orders = sorted({k for _, k in job['index']},
-                            key=lambda k: (abs(k-3), -k))
+            # Prefer a direct comparison including sampled F-SII on the same sentence.
+            orders = sorted({k for _, k in job['index']}, key=lambda k: (
+                'local_terms' not in job['index'].get(('shapiq_fsii_sampled', k), {}),
+                abs(k-3), k))
             for k in orders:
                 if all('local_terms' in job['index'].get((m,k),{}) for m in CORE):
                     produced += 1
