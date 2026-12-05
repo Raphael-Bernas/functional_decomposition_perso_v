@@ -380,7 +380,7 @@ def run_search(anchors, groups, evaluate, *, holdout=None, epsilon=.05, referenc
                guard=None, point_cache_bytes=0, max_component_bytes=1 << 30,
                max_holdout_queries=None, holdout_fraction=.25, focus_indices=(),
                decision_indices=None, projection_indices=None, on_step=None, return_arrays=False,
-               collect_details=False, exhaustive=False, spill_directory=None):
+               collect_details=False, exhaustive=False, spill_directory=None, max_order=None):
     """Run the lattice using whole-bank hybrids and optional independent holdout rows.
 
     ``evaluate`` receives actual integer token rows and returns scalar or vector
@@ -396,6 +396,8 @@ def run_search(anchors, groups, evaluate, *, holdout=None, epsilon=.05, referenc
     Further retained components stay in lossless file-backed arrays until the
     end of their phase. The threshold covers retained marginals only.
     """
+    if max_order is not None and (not isinstance(max_order, int) or max_order < 1 or exhaustive):
+        raise ValueError("max_order must be a positive integer in a non-exhaustive search")
     anchors = _token_rows(anchors)
     holdout = _token_rows(holdout) if holdout is not None else None
     groups = tuple(tuple(group) for group in groups)
@@ -421,7 +423,7 @@ def run_search(anchors, groups, evaluate, *, holdout=None, epsilon=.05, referenc
                            batch_size, max_queries, max_nodes, max_seconds, deadline, guard,
                            point_cache_bytes, max_component_bytes, max_holdout_queries,
                            holdout_fraction, focus_indices, decision_indices, projection_indices,
-                           on_step, return_arrays, collect_details, exhaustive, spill)
+                           on_step, return_arrays, collect_details, exhaustive, spill, max_order)
     finally:
         if spill is not None:
             spill.close()
@@ -431,7 +433,7 @@ def _run_search(anchors, groups, evaluate, holdout, epsilon, reference_cutoff, b
                 max_queries, max_nodes, max_seconds, deadline, guard, point_cache_bytes,
                 max_component_bytes, max_holdout_queries, holdout_fraction, focus_indices,
                 decision_indices, projection_indices, on_step, return_arrays, collect_details,
-                exhaustive, spill):
+                exhaustive, spill, max_order):
 
     start = time.monotonic()
     end = start + max_seconds if max_seconds is not None else None
@@ -481,7 +483,8 @@ def _run_search(anchors, groups, evaluate, holdout, epsilon, reference_cutoff, b
                 memory += size
             energies[mask] = energy
             prediction[:] += row
-            heappush(frontier, (-potential, mask.bit_count(), mask))
+            if max_order is None or mask.bit_count() < max_order:
+                heappush(frontier, (-potential, mask.bit_count(), mask))
         if last_singleton:
             initial_complete = True
         return progress(mask, retained, potential, energy)
@@ -519,6 +522,9 @@ def _run_search(anchors, groups, evaluate, holdout, epsilon, reference_cutoff, b
             status = "exhaustive"
         else:
             status = "epsilon" if mse <= epsilon * variance else "frontier_exhausted"
+        if (status == "frontier_exhausted" and max_order is not None and max_order < len(groups)
+                and any(mask.bit_count() == max_order for mask in components)):
+            status = "order_limit"
     except BudgetStop as exc:
         status, reason = exc.status, str(exc)
     except TimeoutError as exc:

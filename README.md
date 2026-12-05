@@ -2,6 +2,8 @@
 
 This study measures how well an empirical lattice search reconstructs the next-token output of Qwen3.5-0.8B, Gemma 4 E2B Instruct, or Llama 3.2 1B Instruct. It runs a separate search for each prompt and experimental condition. A prompt’s answer label is used to score the intact model and define selected output coordinates.
 
+For the top-128 comparison against shapiq and Sobol at interaction orders 1–5, see the [comparison study](COMPARISON.md).
+
 ## Set up on the remote machine
 
 Use Python 3.11 or newer on Linux or macOS. On a CUDA host, install a PyTorch build compatible with the host's NVIDIA driver before installing the remaining dependencies. Use the checkout of this project as the working directory. [PyTorch installation selector](https://pytorch.org/get-started/locally/)

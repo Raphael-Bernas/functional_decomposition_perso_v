@@ -1,0 +1,4 @@
+-r requirements.txt
+shapiq==1.4.1
+matplotlib>=3.8,<4
+threadpoolctl>=3,<4
