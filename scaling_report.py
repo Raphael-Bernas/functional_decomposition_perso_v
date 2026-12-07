@@ -89,7 +89,7 @@ def _row(identity, method, order, record):
     row=identity|dict(method=method, order=order, status=record.get('status','pending'))
     score=record.get('scores',{})
     for field in SCORES:
-        for bank in ('fit','fresh','endpoint'):
+        for bank in ('fit','fresh','endpoint','original_fit','original_fresh','original_endpoint'):
             row[f'{bank}_{field}']=score.get(bank,{}).get(field)
         for flag in ('edited_wrong','edited_correct'):
             row[f'{flag}_{field}']=score.get(flag,{}).get('scores',{}).get(field)
@@ -106,7 +106,10 @@ def _row(identity, method, order, record):
         row[key]=record.get(key)
     for degree,count in enumerate(record.get('terms_by_order',[]),start=1):
         row[f'terms_order_{degree}']=count
-    for key in ('search_seconds','computed_nodes','expanded_nodes','nonzero_terms_union'):
+    for key in ('search_seconds','computed_nodes','expanded_nodes','nonzero_terms_union',
+                'search_anchor_r2','search_anchor_mse','search_anchor_variance','search_epsilon',
+                'search_energy_cutoff','search_converged','eligible_terms','searched_terms',
+                'search_fraction','retained_fraction'):
         row[key]=record.get(key)
     row['terms_count']=record.get('terms_count',record.get('retained_terms',record.get('n_terms')))
     if row['seconds'] is not None:
@@ -186,8 +189,19 @@ def collect(out):
             actions=[(m,r) for m in methods for r in orders]+[('interpreto_matched',0)]
             if cfg.get('legacy') and ident['grouping']=='position':
                 actions += [('lattice_legacy',r) for r in sorted({1,max(orders)})]
+            old_truth=None
             for method,r in actions:
                 record=_read(directory/f'{method}-{r}.json')
+                # Older runs saved all probabilities, including the original recipient.
+                if record.get('scores') and 'original_fresh' not in record['scores']:
+                    pred_path=directory/f'{method}-{r}-pred.npz'
+                    if pred_path.exists() and (directory/'truth.npz').exists():
+                        from scaling_eval import original_prompt_scores
+                        if old_truth is None:
+                            with np.load(directory/'truth.npz') as data:
+                                old_truth=(data['fit'][:,:1],data['fresh'][:,:1])
+                        with np.load(pred_path) as data:
+                            record['scores'].update(original_prompt_scores(*old_truth, data['prediction'][:,:1]))
                 row=_row(ident,method,r,record)
                 rows.append(row)
                 if record.get('status')!='ok':
@@ -223,7 +237,8 @@ def summaries(rows):
                     completion=len(ok)/len(items), passages=len({r['passage_id'] for r in items}),
                     scored_passages=len({r['passage_id'] for r in ok if r['fresh_r2'] is not None}),
                     scored=sum(r['fresh_r2'] is not None for r in ok))
-        for metric in ('fresh_r2','fresh_total_variation','fresh_winner_agreement','total_seconds','seconds',
+        for metric in ('fresh_r2','fresh_total_variation','fresh_winner_agreement','original_fresh_r2',
+                       'original_fresh_total_variation','original_endpoint_total_variation','total_seconds','seconds',
                        'replay_seconds','total_model_rows','total_model_tokens','model_batches','terms_count'):
             cell[metric]=_median(r.get(metric) for r in ok)
         caps=[r for r in ok if r.get('requested_degree') is not None and r.get('effective_degree') is not None]
@@ -258,7 +273,8 @@ def paired(rows):
         for other in ('shapiq_kernel','spex','shapiq_spex'):
             right=by.get(other)
             if not right:continue
-            for metric in ('fresh_r2','fresh_total_variation','total_seconds','total_model_rows'):
+            for metric in ('fresh_r2','fresh_total_variation','original_fresh_r2',
+                           'original_endpoint_total_variation','total_seconds','total_model_rows'):
                 a,b=left.get(metric),right.get(metric)
                 if a is None or b is None:continue
                 pairs.append(dict(view=key[0],competitor=other,bin=left['bin'],order=left['order'],
@@ -267,10 +283,45 @@ def paired(rows):
     return [dict(zip(keys,k))|_paired_stats(group) for k,group in _clusters(pairs,keys).items()]
 
 
+def paired_cost_fidelity(rows):
+    """Share of matched fits where each method is faster and within the R² allowance."""
+    groups=defaultdict(list)
+    for key, items in _clusters(_views(rows),('view',)+KEY+('order',)).items():
+        by_method={r['method']:r for r in items}
+        ours=by_method.get('lattice')
+        if not ours:
+            continue
+        for competitor in ('shapiq_kernel','spex'):
+            other=by_method.get(competitor)
+            if not other:
+                continue
+            for gap in (0.,.02):
+                group=groups[key[0],ours['bin'],ours['order'],competitor,gap]
+                ranks={}
+                if all(r['status']=='ok' and r.get('total_seconds') is not None
+                       and r.get('fresh_r2') is not None and np.isfinite(r['fresh_r2'])
+                       for r in (ours,other)):
+                    for label,a,b in [('lattice',ours,other),('competitor',other,ours)]:
+                        ranks[label]=float(a['total_seconds'] < b['total_seconds']
+                                           and a['fresh_r2'] >= b['fresh_r2']-gap)
+                group.append(dict(task=ours['task'],passage_id=ours['passage_id'],**ranks))
+    result=[]
+    for (view,bin_name,order,competitor,gap), group in groups.items():
+        comparable=[p for p in group if 'lattice' in p]
+        for label in ('lattice','competitor'):
+            events=[p|{'value':p[label]} for p in comparable]
+            result.append(dict(view=view,bin=bin_name,order=order,competitor=competitor,
+                               evaluated_method='lattice' if label=='lattice' else competitor,
+                               allowed_r2_loss=gap,eligible_conditions=len(group),
+                               missing_pairs=len(group)-len(comparable),
+                               qualifying_conditions=sum(p[label]==1 for p in comparable))|_paired_stats(events))
+    return result
+
+
 def budget_envelopes(rows):
     """Retrospective best completed order within each observed standalone cost cap."""
     grids = {'total_seconds': (1,5,15,60,180,1200),
-             'total_model_rows': (1024,4096,16384,32768,98304)}
+             'total_model_rows': (32,64,128,256,512,1024,4096,16384,32768,98304)}
     individual = []
     eligible = [r for r in rows if r['order'] and r['method'] != 'lattice_legacy']
     for ck, conditions in _clusters(eligible,KEY).items():
@@ -425,8 +476,8 @@ def _figures(folder,cells,paired_rows,rows,conditions,evidence,model):
         observed=[c for c in cells if c['view']==view]
         methods={c['method'] for c in observed}
         subtitle='All positional tokens' if view=='all_token_position' else 'All planned condition types'
-        metric_names={'fresh_r2':'Fresh-donor reconstruction','fresh_total_variation':'Fresh-donor total variation','total_seconds':'Time including grouping','completion':'Fraction completed'}
-        for metric,unit in [('fresh_r2','R²'),('fresh_total_variation','TV'),('total_seconds','seconds'),('completion','fraction')]:
+        metric_names={'fresh_r2':'Edited recipients · fresh-donor reconstruction','fresh_total_variation':'Edited recipients · fresh-donor total variation','original_fresh_r2':'Original prompt · fresh-donor reconstruction','total_seconds':'Time including grouping','completion':'Fraction completed'}
+        for metric,unit in [('fresh_r2','R²'),('original_fresh_r2','R²'),('fresh_total_variation','TV'),('total_seconds','seconds'),('completion','fraction')]:
             values={(c['method'],c['bin'],c['order']):c[metric] for c in observed if c[metric] is not None}
             _heatmap(folder/f'{view}_{metric}.png',values,methods,f'{model} · {subtitle} · {metric_names[metric]}',unit=unit)
         for metric,unit in [('fresh_r2','R² difference'),('total_seconds','seconds difference')]:
@@ -578,6 +629,7 @@ def report(out):
         folder=Path(scratch)
         _write(folder/'conditions.csv',conditions);_write(folder/'fits.csv',rows)
         _write(folder/'heatmap_cells.csv',cells);_write(folder/'paired_differences.csv',pairs)
+        _write(folder/'paired_cost_fidelity.csv',paired_cost_fidelity(rows))
         _write(folder/'time_to_fidelity.csv',threshold_table(rows))
         operating_points,budget_cells,budget_pairs=budget_envelopes(rows)
         _write(folder/'fixed_budget_conditions.csv',operating_points)
@@ -588,6 +640,7 @@ def report(out):
         _write(folder/'model_accuracy_by_length.csv',_model_performance(native))
         _write(folder/'sensitivity_indices.csv',list(_sensitivity_outputs(out,conditions)))
         _write(folder/'lattice_optimization.csv',_legacy_comparison(rows))
+        _write(folder/'batch_precision.csv',[_read(p) for p in sorted((out/'numerics').glob('length-*.json'))])
         _write(folder/'interpreto_native_coverage.csv',native_indices)
         _write(folder/'annotated_evidence.csv',evidence)
         coverage=[]
@@ -626,6 +679,8 @@ def report(out):
         (folder/'README.md').write_text(
             '# Scaling results\n\nStart with the all-token position heatmaps. Their x-axis is measured feature count after grouping and their y-axis is maximum interaction order. The all-conditions figures pool distinct donor, grouping and density conditions; fits.csv and fit_coverage.csv retain these factors. Grey cells lack an eligible measurement. The order axis is the requested maximum order. The reduced_decoder_degree column counts SPEX fits that used a lower internal decoder degree at their allocated budget. An R² can be negative or undefined for a constant target.\n\n'
             'conditions.csv includes every planned grouping. A missing or unsuccessful grouping has unknown or empty dimension and enters the setup coverage table. Eligible fit counts start only after a nonempty partition is known. Each cold time includes grouping setup, discovery, fitting and prediction. Uncertainty for paired differences uses the mean paired difference within passage, followed by 1,000 stratified passage bootstrap draws. Positive R² differences favor lattice; negative TV and time differences favor lattice. CIs require two passages per contributing dataset.\n\n'
+            'fits.csv distinguishes the anchor stopping score (search_anchor_r2), reconstruction on edited recipients (fit_r2 and fresh_r2), and reconstruction across masks of the original prompt (original_fit_r2 and original_fresh_r2). original_endpoint_total_variation describes the single, intact prediction. R² for that single vector is undefined. search_fraction and retained_fraction count nonempty subsets relative to all terms allowed at the requested order. Search diagnostics require a run that recorded them.\n\n'
+            'paired_cost_fidelity.csv measures how often either method was strictly faster, including grouping, with equal or better fresh-donor R² or within 0.02 R² of its peer. It compares identical conditions and requested orders. The estimate gives each passage equal weight. Missing fits and raw qualifying counts are reported separately. The 0.02 allowance is a descriptive sensitivity analysis.\n\n'
             'time_to_fidelity.csv uses the fastest completed tested order reaching each threshold per condition. This is a retrospective operating point, not measured within-fit time to convergence. Resolved includes conditions with a hit and conditions with all eligible orders closed; pending is explicit. Correctness summaries distinguish the original answer, the edited recipient answer, and the actual model choice on each individual edited hybrid. For individual hybrids the donor-mean surrogate is compared with the model on that physical input, so error includes donor variability. Donor edits can change the label itself.\n\n'
             'fixed_budget_conditions.csv selects the best measured fresh-donor R² across completed independent orders in each condition under each listed standalone wall-time or physical-row ceiling. Both include paid grouping setup. Ties favor lower observed cost, then lower order. selected_tv is for the R²-selected fit. These are retrospective upper envelopes of measured fits; they give no prospective selection guarantee. No curve is interpolated or extrapolated. fixed_budget_summary.csv exposes eligible, completed and under-budget counts. fixed_budget_paired_r2.csv compares only identical conditions and cost ceilings with two measured values and reports stratified passage bootstrap intervals; cells without a pair retain empty estimates and their exact missing counts.\n\n'
             'Evidence alignment uses native-winning-token importance, average precision and equal-token-budget recall. Native Interpreto has its own replacement and computational scope. Native and matched Sobol rankings do not supply a reconstruction R². Evidence disagreements compare AP minus passage evidence prevalence with highlighted removal minus a matched random removal.\n')

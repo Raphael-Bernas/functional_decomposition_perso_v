@@ -67,6 +67,41 @@ def test_report_outputs(tmp_path):
         assert {r['case_id'] for r in csv.DictReader(f)}=={'case1','case2'}
 
 
+def test_backfill_recovers_original_prompt_from_arrays_without_touching_run(tmp_path):
+    fixture(tmp_path)
+    folder=tmp_path/'cases/case1/all--mask--position--standard'
+    truth=np.zeros((4,2,129))
+    truth[:,:,0]=np.linspace(.2,.8,4)[:,None]
+    truth[:,:,-1]=1-truth[:,:,0]
+    np.savez(folder/'truth.npz',fit=truth,fresh=truth)
+    np.savez(folder/'lattice-1-pred.npz',prediction=truth)
+    record=folder/'lattice-1.json'
+    before=record.read_bytes()
+    _,rows,*_=collect(tmp_path)
+    row=next(r for r in rows if r['case_id']=='case1' and r['method']=='lattice' and r['order']==1)
+    assert row['original_fresh_r2']==1 and row['original_endpoint_total_variation']==0
+    assert row['fresh_r2']==.8 and row['original_endpoint_r2'] is None
+    assert before==record.read_bytes()
+
+
+def test_faster_within_fidelity_is_symmetric_and_counts_missing(tmp_path):
+    from scaling_report import paired_cost_fidelity
+    fixture(tmp_path)
+    _,rows,*_=collect(tmp_path)
+    for r in rows:
+        if r['order']==1 and r['method']=='spex' and r['case_id']=='case1':
+            r.update(total_seconds=2.,fresh_r2=.79)
+        if r['order']==1 and r['method']=='lattice' and r['case_id']=='case2':
+            r['total_seconds']=2.
+    values=[v for v in paired_cost_fidelity(rows) if v['view']=='all_token_position']
+    peer=next(v for v in values if v['evaluated_method']=='spex' and v['order']==1 and v['allowed_r2_loss']==.02)
+    assert peer['estimate']==.5 and peer['pairs']==2 and peer['qualifying_conditions']==1
+    strict=next(v for v in values if v['evaluated_method']=='spex' and v['order']==1 and v['allowed_r2_loss']==0)
+    assert strict['estimate']==0
+    unpaired=next(v for v in values if v['order']==2)
+    assert unpaired['estimate'] is None and unpaired['missing_pairs']==2
+
+
 def test_matched_envelopes_pair_only_measured_and_include_grouping(tmp_path):
     from scaling_report import budget_envelopes
     fixture(tmp_path)

@@ -39,10 +39,32 @@ def test_extended_cost_charged_once_and_zero_queries_cannot_certify_large_dimens
     assert list(ORDINARY) in job['specs']
     assert data['estimated_study_hours'] == pytest.approx(1.25*(1000+2*(len(job['specs'])-1)+4)/3600)
     assert data['high_dimension_successes']=={'lattice':0,'spex':0}
+    assert data['paired_128_pilot_orders']==[] and data['high_dimension_advisory']
     assert len(data['high_dimension_pilot'])==10
     pilot(tmp_path,physical_rows=0)
     data=freeze(manifest,tmp_path,known_time)
     assert data['status']=='no_measured_128_fit' and not data['cases']
+
+
+def test_pilot_only_legacy_cost_is_paid_once_and_pairs_require_same_order(tmp_path):
+    ref=pilot(tmp_path)
+    ev=case('test','evaluation',128)
+    manifest=dict(cases=[ref,ev],tokenizer_names=list(ev['geometry']))
+    stress=tmp_path/'cases'/ref['id']/'--'.join(STRESS)
+    raw=freeze(manifest,tmp_path,1018)
+    for r in (1,5):
+        save_json(stress/f'lattice_legacy-{r}.json',dict(action_seconds=90))
+    for method,order in [('lattice',2),('spex',2),('spex',3)]:
+        save_json(stress/f'{method}-{order}.json',dict(method=method,order=order,status='ok',effective_degree=1,
+                  cost=dict(model_rows=3),seconds=30,scores=dict(fresh=dict(r2=.90))))
+        (stress/f'{method}-{order}-pred.npz').touch()
+    adjusted=freeze(manifest,tmp_path,1018)
+    assert adjusted['pilot_seconds']==raw['pilot_seconds']==1018
+    assert adjusted['pilot_legacy_validation_seconds']==180
+    assert adjusted['study_overhead_allowance_seconds']==raw['study_overhead_allowance_seconds']==10
+    assert (raw['estimated_study_hours']-adjusted['estimated_study_hours'])*3600==pytest.approx(180*1.25)
+    assert adjusted['paired_128_pilot_orders']==[2]
+    assert adjusted['paired_128_uncapped_spex_orders']==[] and adjusted['passages_by_target_length']=={128:1}
 
 
 def test_incomplete_or_nominal_high_dimensional_calibration_never_freezes(tmp_path):

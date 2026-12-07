@@ -242,7 +242,17 @@ def stage(args):
                     save_json(directory/'condition.json',dict(status='no_groups',d=g['d'],d_prime=0,L=g['L'],
                               case_id=case['id'],passage_id=case['passage_id'],task=case['task'],
                               panel=panel,law=law,grouping=group,density=density,groups=[]))
-                save_json(directory/'wall.json',dict(wall_seconds=prior+time.monotonic()-start, prior_committed_seconds=prior))
+                wall_seconds=prior+time.monotonic()-start
+                numeric=out/'numerics'/f"length-{case['target_d']}.json"
+                if (p.active and tuple(s)==('all','mask','position','standard') and not numeric.exists()):
+                    import numpy as np
+                    from scaling_eval import batch_precision
+                    bank=bank_cache[key]
+                    sample=np.vstack((bank['anchors'],bank['holdout'],bank['audit_anchors']))
+                    check=batch_precision(oracle,sample,config['batch'])
+                    save_json(numeric,dict(case_id=case['id'],target_d=case['target_d'],d=g['d'],L=g['L'],
+                                           device=device,dtype=str(model.dtype),**check))
+                save_json(directory/'wall.json',dict(wall_seconds=wall_seconds, prior_committed_seconds=prior))
                 done+=1
     save_json(out/'progress.json',dict(status='native_pending',completed=done,total=total,time=time.time()))
 
@@ -321,6 +331,14 @@ def supervise(args):
                               config={k:v for k,v in plan['config'].items() if k not in ('model','legacy')})
                 save_json(base/'workload.json',result)
                 print('Gemma pilot forecast:',result['status'],'minimum total hours',round(result['minimum_total_hours'],2))
+                print('Paired lattice/SPEX orders completed at 128 positions:',result['paired_128_pilot_orders'])
+                print('Paired orders reaching the requested SPEX decoder degree:',result['paired_128_uncapped_spex_orders'])
+                if result['high_dimension_advisory']:
+                    print(result['high_dimension_advisory'])
+                if result['status']=='ready':
+                    print(f"Estimated production {result['estimated_study_hours']:.1f} h, "
+                          f"Gemma pilot + production {result['estimated_total_hours']:.1f} h.")
+                    print('Independent evaluation passages by target length:',result['passages_by_target_length'])
             save_json(out/'progress.json',dict(status='complete',elapsed_seconds=time.monotonic()-start,
                       updated=time.time()))
         except (Exception, KeyboardInterrupt) as exc:

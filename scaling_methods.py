@@ -245,7 +245,20 @@ def fit(method, order, d, game, search, probe_masks, *, seed=0, budget=None,
             res = search(order)
             support = sorted(map(int, res['support']), key=lambda m: (m.bit_count(), m))
             info = {name:res[name] for name in ('computed_nodes','expanded_nodes','search_seconds') if name in res}
-            info.update(backend='potential-lattice', search_status=res['status'])
+            # The search reconstructs outputs of the anchor sentences. The separate
+            # fit/fresh scores below measure donor-averaged coalition predictions.
+            eligible = sum(comb(d, j) for j in range(1, order + 1))
+            variance, mse = res.get('anchor_variance'), res.get('anchor_mse')
+            info.update(backend='potential-lattice', search_status=res['status'],
+                        search_converged=res.get('converged', res['status'] == 'epsilon'),
+                        search_epsilon=res.get('epsilon'), search_energy_cutoff=res.get('reference_cutoff'),
+                        search_anchor_variance=variance, search_anchor_mse=mse,
+                        search_anchor_r2=1 - mse / variance if variance and mse is not None else None,
+                        eligible_terms=eligible, retained_fraction=sum(bool(m) for m in support) / eligible)
+            if 'computed_nodes' in res:
+                # The original computed-node counter includes the empty baseline.
+                searched = max(0, res['computed_nodes'] - 1)
+                info.update(searched_terms=searched, search_fraction=searched / eligible)
             if res['status'] not in ('epsilon','exhaustive','order_limit','frontier_exhausted'):
                 return None, dict(info, status=res['status'], reason=res.get('reason'),
                                   partial_terms=max(0,len(support)-1), runtime_seconds=perf_counter()-start)

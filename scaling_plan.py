@@ -66,7 +66,9 @@ def _stress_coverage(directory, case):
             if status not in ('ok','FitExpired','FitLimit','memory_limit','insufficient_budget_or_rank',
                               'rank_budget','numeric_limit','gpu_memory_limit','query_budget','time_budget','node_budget','deadline'):
                 raise ValueError(f'Unexpected 128-position pilot status {status!r} in {file}')
+            fresh_r2=result.get('scores',{}).get('fresh',{}).get('r2')
             rows.append(dict(case_id=case['id'], method=method, order=r, status=status,
+                             fresh_r2_defined=isinstance(fresh_r2,(int,float)) and math.isfinite(fresh_r2),
                              effective_degree=result.get('effective_degree'), search_status=result.get('search_status'),
                              model_rows=physical, seconds=_elapsed(result['seconds'], file),
                              reason=result.get('reason')))
@@ -104,6 +106,7 @@ def freeze(manifest, directory, calibration_seconds, target_hours=48, hard_hours
         raise ValueError('Expected 0 < target hours <= hard hours <= 72')
     durations = defaultdict(list)
     natives = defaultdict(list)
+    validation_seconds = 0.
     coverage = []
     for case in (c for c in manifest['cases'] if c['split']=='calibration'):
         base = directory/'cases'/case['id']
@@ -114,7 +117,14 @@ def freeze(manifest, directory, calibration_seconds, target_hours=48, hard_hours
             duration = _elapsed(read_json(f)['wall_seconds'],f)
             if duration == 0:
                 raise ValueError(f'Unmeasured Gemma pilot condition: {f}')
-            durations[case['target_d'],_cost_class(case,spec)].append(duration)
+            # The legacy lattice A/B is a one-off experiment. Its cost belongs
+            # to the Gemma pilot clock, but is never repeated in production.
+            legacy = sum(_elapsed(read_json(path)['action_seconds'], path)
+                         for path in f.parent.glob('lattice_legacy-*.json'))
+            if legacy >= duration:
+                raise ValueError(f'Legacy validation accounts for the entire measured condition: {f}')
+            validation_seconds += legacy
+            durations[case['target_d'],_cost_class(case,spec)].append(duration - legacy)
         native = read_json(base/'native_interpreto.json')
         if native['status']!='ok':
             raise ValueError('Original Interpreto Gemma pilot failed: '+str(native.get('reason')))
@@ -133,14 +143,27 @@ def freeze(manifest, directory, calibration_seconds, target_hours=48, hard_hours
     # Unpriced loading, warmup and passage preparation time gets one additional
     # allowance for the production launch. Pilot seconds have already been spent.
     measured = sum(sum(times) for times in durations.values()) + sum(sum(times) for times in natives.values())
-    overhead = max(0., calibration_seconds-measured)
+    overhead = max(0., calibration_seconds-measured-validation_seconds)
     rate = {key:max(times) for key,times in durations.items()}
     for b in pools:
         rate[b,'matched'] = max(rate[b,'matched'],rate[b,'ordinary'])
-    result = dict(pilot_seconds=calibration_seconds, study_overhead_allowance_seconds=overhead,
+    scored = {method:{(row['case_id'],row['order']) for row in coverage
+                      if row['method']==method and row['status']=='ok' and row['fresh_r2_defined']}
+              for method in ('lattice','spex')}
+    paired_orders = sorted({r for _,r in scored['lattice'] & scored['spex']})
+    uncapped_spex = {(row['case_id'],row['order']) for row in coverage if row['method']=='spex'
+                     and row.get('effective_degree') is not None and row['effective_degree'] >= row['order']}
+    paired_uncapped = sorted({r for _,r in scored['lattice'] & scored['spex'] & uncapped_spex})
+    result = dict(pilot_seconds=calibration_seconds, pilot_legacy_validation_seconds=validation_seconds,
+                  study_overhead_allowance_seconds=overhead,
                   target_hours=target_hours, hard_hours=hard_hours, forecast_safety_factor=1.25,
                   measured_seconds=[dict(target_d=b,panel=p,values=vs) for (b,p),vs in durations.items()],
                   high_dimension_pilot=coverage,
+                  paired_128_pilot_orders=paired_orders,
+                  paired_128_uncapped_spex_orders=paired_uncapped,
+                  high_dimension_advisory=('' if len(paired_uncapped)==5 else
+                      'Some orders lack a paired finite fresh-donor R² with the requested SPEX degree '
+                      'at 128 positions. Review completion and effective degrees in the pilot.'),
                   high_dimension_successes={m:sum(r['status']=='ok' for r in coverage if r['method']==m)
                                             for m in ('lattice','spex')})
     available = [c for pool in pools.values() for c in pool]
@@ -178,7 +201,7 @@ def freeze(manifest, directory, calibration_seconds, target_hours=48, hard_hours
         best = max(on_target,key=lambda c:(c['paired_bins'],c['tier']=='full',len(c['jobs'])))
     else:
         best = min(allowed,key=lambda c:c['minimum'])
-    return result | dict(status='ready',schedule_tier=best['tier'],
+    return result | dict(status='ready',schedule_tier=best['tier'],passages_by_target_length=best['bin_counts'],
                          selected_minimum_total_hours=best['minimum']/3600,
                          estimated_total_hours=best['total']/3600,
                          estimated_study_hours=(best['total']-calibration_seconds)/3600,cases=best['jobs'])

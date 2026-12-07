@@ -65,6 +65,29 @@ def bits(masks, dimension):
                        for mask in masks], dtype=bool).reshape(-1, dimension)
 
 
+def batch_precision(oracle, points, batch_size):
+    """Measure the numerical effect of regrouping identical inputs on this device."""
+    _, indices = np.unique(points, axis=0, return_index=True)
+    sample = points[np.sort(indices)[:batch_size]]
+    def evaluate(rows):
+        oracle.cache.clear()
+        return oracle.evaluate('top128_other', rows)
+    try:
+        batch = evaluate(sample)
+        repeat = evaluate(sample)
+        # Bound independent forwards even when production batches are very large.
+        n = min(len(sample), 4)
+        solo = np.concatenate([evaluate(row[None, :]) for row in sample[:n]])
+        difference = solo.astype(np.float64) - batch[:n]
+        return dict(batch_rows=len(sample), singleton_rows=n,
+                    max_abs_probability_delta=float(np.abs(difference).max()),
+                    rms_probability_delta=float(np.sqrt(np.square(difference).mean())),
+                    repeat_batch_max_abs_delta=float(np.max(np.abs(batch-repeat))),
+                    winner_disagreements=int(np.sum(solo[:,:128].argmax(1)!=batch[:n,:128].argmax(1))))
+    finally:
+        oracle.cache.clear()
+
+
 def probes(dimension, count, seed):
     """Uniform distinct proper coalitions, in portable arbitrary-width integers."""
     full = (1 << dimension) - 1
@@ -90,11 +113,19 @@ def score_rows(truth, predicted):
     return stats
 
 
+def original_prompt_scores(truth_a, truth_b, predicted):
+    """Recipient zero is the intact prompt. The last selector keeps every group."""
+    return dict(original_fit=score_rows(truth_a[:-1, :1], predicted[:-1, :1]),
+                original_fresh=score_rows(truth_b[:-1, :1], predicted[:-1, :1]),
+                original_endpoint=score_rows(truth_b[-1:, :1], predicted[-1:, :1]))
+
+
 def evaluate_prediction(truth_a, truth_b, predicted, correct):
     # The last mask is the intact recipient. Row zero is the original prompt.
     result = dict(fit=score_rows(truth_a[:-1,1:], predicted[:-1,1:]),
                   fresh=score_rows(truth_b[:-1,1:], predicted[:-1,1:]),
                   endpoint=score_rows(truth_b[-1:,1:], predicted[-1:,1:]))
+    result.update(original_prompt_scores(truth_a, truth_b, predicted))
     for flag in (False, True):
         selected = np.flatnonzero(np.asarray(correct[1:]) == flag) + 1
         result['edited_correct' if flag else 'edited_wrong'] = dict(

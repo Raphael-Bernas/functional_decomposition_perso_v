@@ -613,6 +613,7 @@ def _run_search(anchors, groups, evaluate, holdout, epsilon, reference_cutoff, b
 
     search_seconds = time.monotonic() - start
     result = dict(status=status, reason=reason, converged=status == "epsilon", epsilon=epsilon,
+                  anchor_variance=variance, anchor_mse=trace[-1]['mse'] if trace else None,
                   reference_cutoff=bool(reference_cutoff), computed_nodes=computed,
                   retained_nodes=len(components), expanded_nodes=expanded, support=list(components),
                   maximum_order=max((mask.bit_count() for mask in components), default=0),

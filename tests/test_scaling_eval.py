@@ -5,7 +5,7 @@ import numpy as np
 
 from compare_game import DonorGame
 from run import save_json
-from scaling_eval import (FitLimit, RowOracle, audit_span, bits, evaluate_prediction,
+from scaling_eval import (FitLimit, RowOracle, audit_span, batch_precision, bits, evaluate_prediction,
                           probes, rank_evidence)
 from scaling_plan import freeze, measured_specs
 
@@ -50,6 +50,19 @@ class ScalingEvaluationTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError,'absent'):
             RowOracle(oracle,2,3,replay=meter.table)(np.array([[4]]))
 
+    def test_batch_precision_compares_identical_rows_and_bypasses_cache(self):
+        class Rounded(Oracle):
+            def evaluate(self,target,points):
+                assert target=='top128_other' and not self.cache
+                self.cache['used']=True
+                return np.repeat(points[:,:1],129,axis=1) + (0.01 if len(points)>1 else 0.)
+        oracle=Rounded()
+        stats=batch_precision(oracle,np.array([[4],[3],[4],[2]]),16)
+        self.assertEqual((stats['batch_rows'],stats['singleton_rows']),(3,3))
+        self.assertAlmostEqual(stats['max_abs_probability_delta'],.01)
+        self.assertEqual(stats['repeat_batch_max_abs_delta'],0)
+        self.assertEqual(oracle.cache,{})
+
     def test_tied_evidence_and_equal_length_controls(self):
         groups=[[i] for i in range(6)]
         self.assertEqual(rank_evidence(groups,[0]*6,range(6),[0,1])['average_precision'],1/3)
@@ -69,6 +82,15 @@ class ScalingEvaluationTests(unittest.TestCase):
         stats=evaluate_prediction(y,y,p,np.array([False,True,False]))
         self.assertEqual(stats['edited_correct']['scores']['r2'],1.)
         self.assertLess(stats['edited_wrong']['scores']['r2'],1.)
+        # Perturb just the original recipient, independently of the two edited recipients.
+        original_bad=p.copy()
+        original_bad[:,0]=y[0,0]
+        changed=evaluate_prediction(y,y,original_bad,np.array([False,True,False]))
+        self.assertEqual(stats['fresh']['r2'],changed['fresh']['r2'])
+        self.assertEqual(stats['original_fresh']['r2'],1.)
+        self.assertLess(changed['original_fit']['r2'],0.)
+        self.assertIsNone(changed['original_endpoint']['r2'])
+        self.assertAlmostEqual(changed['original_endpoint']['total_variation'],.3)
 
     def test_shared_schedule_freezes_and_rejects_over_budget(self):
         with tempfile.TemporaryDirectory() as tmp:
