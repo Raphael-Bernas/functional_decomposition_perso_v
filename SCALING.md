@@ -17,6 +17,20 @@ python scaling.py llama --device cuda
 
 For a quick integration check using one existing short question, run `python scaling.py qwen --device cuda --profile smoke`. The launcher writes live subprocess output and tracebacks to `worker.log` in the profile directory. Use `--status` for current progress and `--report` to regenerate figures for a partial or completed profile. Use the same `--work-dir` on every command if overriding the default. One machine can prepare the assets and the external manifest before another machine starts. Across separate disks transfer the shared `passages.json` and `workload.json`. Every model verifies the manifest and code fingerprint. A lock prevents two workers writing the same model run.
 
+## Fit a completed pilot to a 50-hour total
+
+When Gemma's original planner records `minimum_exceeds_limit`, preview the compact schedule on the machine with the calibration results. The preview reads the existing files, prints the estimated hours, passage counts and conditions, and uses no GPU.
+
+```bash
+python compact_study.py
+```
+
+Use `python compact_study.py --launch` to freeze that schedule and start or resume Gemma production on the visible CUDA GPU. Use `--freeze` to save the plan without launching a model. The first freeze archives the refused forecast as `workload.before-compact.json` alongside `workload.json`. Qwen and Llama use the ordinary production commands above and the same frozen workload.
+
+The planner reserves positional placeholder swaps across six passage lengths, including an evaluation passage with exactly 128 positions for each tokenizer. On one short passage it crosses all four swap laws with the same eligible positions, and compares position, word, syntax, potential-guided and size-matched random groups under one law. It then buys independent passages, further paired controls, contiguous groups and additional short-input groupings as the budget allows. The per-fit methods, interaction orders, top-128-plus-OTHER output, row limits and time limits stay calibrated. A planned cell counts as a fidelity comparison only when both methods return finite scores. The workload lists which planned comparisons have passage replication.
+
+The budget uses the full elapsed Gemma calibration time, the saved startup allowance, one native Interpreto charge per selected passage and the measured cost of each selected condition with a 25% contingency on production work. Fifty hours is the maximum **forecast** including calibration. The supervisor retains the 72-hour cumulative **wall-clock limit**. Actual times can differ across passages, group sizes and GPUs.
+
 ## What changes in a cell
 
 - **d** counts real tokenizer positions of the explained passage, **d′** counts retained groups, and **L** includes the instructions, question, choices and any added BOS token. **r** is the maximum interaction order, 1–5. The 128 output token IDs are chosen once per intact prompt. The 129th coordinate is the remaining vocabulary mass.
