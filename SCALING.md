@@ -5,15 +5,14 @@ Run this profile on one allocated CUDA GPU per model. The same saved passages an
 ```bash
 python -m pip install -r requirements-scaling.txt
 python -m spacy download en_core_web_sm
-python scaling.py gemma --device cuda --profile pilot
+python start_gemma_scaling.py
 ```
 
-The Gemma pilot stages the pinned tokenizers for all three models. Configure Hugging Face access to the gated Llama checkpoint if its pinned snapshot is absent. Calibration uses separate passages in six length ranges and measures both positional and learned-group conditions. It also measures the original Interpreto pipeline on the actual device. Inspect the printed estimated hours and `runs/token-scaling-v1/workload.json` in the work directory. Once its status is `ready`, run each model with one command.
+This command runs Gemma calibration and immediately starts Gemma production when the saved workload is ready. Both phases resume their own checkpoints and share the 72-hour clock. To run calibration alone, use `python scaling.py gemma --device cuda --profile pilot`. The Gemma pilot stages the pinned tokenizers for all three models. Configure Hugging Face access to the gated Llama checkpoint if its pinned snapshot is absent. Calibration uses separate passages in six length ranges and measures both positional and learned-group conditions. It also measures the original Interpreto pipeline on the actual device. Its fit results, coverage and timings remain in `runs/token-scaling-v1/gemma/pilot/`. The budget decision and estimated hours are in `runs/token-scaling-v1/workload.json`. Once its status is `ready`, each of the other models can start on its own GPU using the same workload.
 
 ```bash
 python scaling.py qwen --device cuda
 python scaling.py llama --device cuda
-python scaling.py gemma --device cuda
 ```
 
 For a quick integration check using one existing short question, run `python scaling.py qwen --device cuda --profile smoke`. The launcher writes live subprocess output and tracebacks to `worker.log` in the profile directory. Use `--status` for current progress and `--report` to regenerate figures for a partial or completed profile. Use the same `--work-dir` on every command if overriding the default. One machine can prepare the assets and the external manifest before another machine starts. Across separate disks transfer the shared `passages.json` and `workload.json`. Every model verifies the manifest and code fingerprint. A lock prevents two workers writing the same model run.
