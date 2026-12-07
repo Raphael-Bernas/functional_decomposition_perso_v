@@ -8,12 +8,17 @@ regressions. SVARM-IQ uses the same stratified Monte Carlo weights.
 from math import comb
 
 import numpy as np
-from scipy.special import bernoulli, binom
 
-from compare_shap import UnidentifiableDesign
+from compare_shap import InvalidEstimate, UnidentifiableDesign
 
 
 CLASSES = {'shapiq_kernel': 'KernelSHAPIQ', 'shapiq_svarm': 'SVARMIQ'}
+
+
+def coalition_ids(bits):
+    """Convert Boolean rows to little-endian Python masks, including positions ≥63."""
+    packed = np.packbits(bits, axis=1, bitorder='little')
+    return [int.from_bytes(row.tobytes(), 'little') for row in packed]
 
 
 def _kernel_design(estimator):
@@ -72,27 +77,29 @@ def _kernel_sii(estimator, flat, stages):
     return np.concatenate(blocks)
 
 
-def _svarm_sii(estimator, flat, masks, support):
+def _monte_carlo_sii(estimator, flat, interactions, stratified):
+    from scipy.special import binom
     sampler = estimator._sampler
     sizes = sampler.coalitions_size
     sampled = sampler.is_coalition_sampled
     counts = sampler.coalitions_counter
-    n = estimator.n
     standard = estimator._get_standard_form_weights('SII')
-    cardinality = np.array([s.bit_count() for s in range(1 << n)])
-    linear = np.zeros((len(support), len(masks)))
-    for i, mask in enumerate(support[1:], 1):
-        degree = int(mask).bit_count()
-        intersection = masks & mask
-        intersection_size = cardinality[intersection]
-        # SVARM-IQ strata use both the *exact subset* in the intersection and
-        # the coalition's size. Their population counts are binomial.
-        stratum = (sizes << n) + intersection
-        _, inverse = np.unique(stratum, return_inverse=True)
-        sampled_counts = np.bincount(inverse, weights=counts * sampled)
-        adjustments = counts.astype(float)
-        adjustments[sampled] *= (binom(n-degree, sizes[sampled]-intersection_size[sampled])
-                                 / sampled_counts[inverse[sampled]])
+    bits = sampler.coalitions_matrix
+    linear = np.zeros((len(interactions), len(bits)))
+    if not stratified:
+        adjustments = estimator._shapiq_routine()
+    for i, group in enumerate(interactions[1:], 1):
+        degree = len(group)
+        intersection = bits[:, group]
+        intersection_size = intersection.sum(axis=1)
+        if stratified:
+            # Encode only the r bits inside the interaction, even for 128 players.
+            stratum = (sizes << degree) + intersection @ (1 << np.arange(degree))
+            _, inverse = np.unique(stratum, return_inverse=True)
+            sampled_counts = np.bincount(inverse, weights=counts * sampled)
+            adjustments = counts.astype(float)
+            adjustments[sampled] *= (binom(estimator.n-degree, sizes[sampled]-intersection_size[sampled])
+                                     / sampled_counts[inverse[sampled]])
         linear[i] = standard[degree, sizes, intersection_size] * adjustments
     baseline = flat[sampler.empty_coalition_index]
     sii = linear @ (flat - baseline)
@@ -102,16 +109,24 @@ def _svarm_sii(estimator, flat, masks, support):
 
 def _aggregate_ksii(sii, support, k):
     """shapiq's SII-to-k-SII Bernoulli aggregation, shared over response columns."""
-    sizes = np.array([int(mask).bit_count() for mask in support])
-    subset = (support[:, None] & support) == support[:, None]
-    weights = bernoulli(k)[np.maximum(0, sizes[None, :] - sizes[:, None])] * subset
-    values = weights @ sii
-    values[0] = sii[0]
+    from scipy.special import bernoulli
+    weights = bernoulli(k)
+    values = sii.copy()
+    lookup = {int(mask): i for i, mask in enumerate(support)}
+    for row, raw_mask in enumerate(support):
+        mask = int(raw_mask)
+        subset = (mask-1) & mask
+        while subset:
+            weight = weights[mask.bit_count()-subset.bit_count()]
+            if weight:
+                values[lookup[subset]] += weight * sii[row]
+            subset = (subset-1) & mask
     return values
 
 
 def fit_sampled_ksii(method, game, n, k, budget, seed, shapiq, evaluate):
-    estimator = getattr(shapiq, CLASSES[method])(n=n, max_order=k, index='k-SII', random_state=seed)
+    name = 'SHAPIQ' if method == 'shapiq_mc' else CLASSES[method]
+    estimator = getattr(shapiq, name)(n=n, max_order=k, index='k-SII', random_state=seed)
     data = None
     stages = None
     game_seconds = 0.
@@ -125,20 +140,21 @@ def fit_sampled_ksii(method, game, n, k, budget, seed, shapiq, evaluate):
 
     native_fit = estimator.approximate(budget=budget, game=first_channel)
     subsets = sorted(estimator.interaction_lookup, key=estimator.interaction_lookup.get)
-    support = np.array([sum(1 << i for i in subset) for subset in subsets])
+    support = np.array([sum(1 << int(i) for i in subset) for subset in subsets],
+                       dtype=np.int64 if n < 64 else object)
     flat = data.reshape(len(data), -1)
     values = np.empty((len(support), flat.shape[1]))
     values[:, 0] = [native_fit[subset] for subset in subsets]
-    masks = estimator._sampler.coalitions_matrix @ (1 << np.arange(n))
+    masks = coalition_ids(estimator._sampler.coalitions_matrix)
     if flat.shape[1] > 1:
         if method == 'shapiq_kernel':
             sii = _kernel_sii(estimator, flat[:, 1:], stages)
         else:
-            sii = _svarm_sii(estimator, flat[:, 1:], masks, support)
+            sii = _monte_carlo_sii(estimator, flat[:, 1:], subsets, method == 'shapiq_svarm')
         values[:, 1:] = _aggregate_ksii(sii, support, k)
     if not np.isfinite(values).all():
-        raise ValueError(f'Non-finite coefficients from {CLASSES[method]}')
+        raise InvalidEstimate(f'Non-finite coefficients from {name}')
     order = np.argsort(support)
-    info = dict(backend='shapiq.'+CLASSES[method]+'/shared-design', coalitions=len(masks),
-                sampled_masks=masks.tolist(), game_seconds=game_seconds, exact=not native_fit.estimated)
+    info = dict(backend='shapiq.'+name+'/shared-design', coalitions=len(masks),
+                sampled_masks=masks, game_seconds=game_seconds, exact=not native_fit.estimated)
     return support[order], values[order].reshape((len(order),) + data.shape[1:]), info

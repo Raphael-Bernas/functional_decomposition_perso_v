@@ -82,7 +82,7 @@ class NextTokenModel:
             use_safetensors=True,
         ).eval().to(self.device)
         self.vocab = self.model.config.get_text_config().vocab_size
-        self.rows = self.forwards = 0
+        self.rows = self.forwards = self.tokens = 0
         self.seconds = 0.
 
     @torch.inference_mode()
@@ -102,11 +102,13 @@ class NextTokenModel:
             raise FloatingPointError(f'Nonfinite {self.model.config.model_type} next-token logits in {self.dtype}')
         self.seconds += monotonic()-start
         self.rows += len(rows)
+        self.tokens += ids.numel()
         self.forwards += 1
         return result
 
     def counters(self):
-        return dict(model_rows=self.rows, model_forwards=self.forwards, model_seconds=self.seconds)
+        return dict(model_rows=self.rows, model_forwards=self.forwards, model_tokens=self.tokens,
+                    model_seconds=self.seconds)
 
 
 class PromptOracle:
@@ -165,33 +167,44 @@ class PromptOracle:
 
     @torch.inference_mode()
     def _views(self, logits, full):
-        log_z = logits.logsumexp(-1, keepdim=True)
-        logp = logits - log_z
-        p = logp.exp()
-        top_logp = logp.index_select(1, self.top)
-        top = p.index_select(1, self.top)
-        choices = logits.index_select(1, self.choices).softmax(-1)
-
         def remainder(values, k):
             selected = values[:, :k]
             return torch.cat((selected, (1-selected.sum(-1, keepdim=True)).clamp_min(0)), dim=1)
 
-        views = {
-            'choice_probability': choices,
-            'gold_log_odds': (logits[:, self.gold_id] - logits.index_select(1, self.distractors).logsumexp(-1))[:, None],
-            **{f'top{k}_other': remainder(top, k) for k in (5, 16, 32, 64, 128)
-               if f'top{k}_other' in self.targets},
-            'entropy': -(p*logp).sum(-1, keepdim=True),
-            'top32_log_probability': top_logp[:, :32],
-            'top32_centered_logit': logits.index_select(1, self.top)[:, :32] - logits.mean(-1, keepdim=True),
-        }
+        choice_logits = logits.index_select(1, self.choices)
+        views = {'choice_probability': choice_logits.softmax(-1),
+                 'gold_log_odds': (logits[:, self.gold_id] -
+                                   logits.index_select(1, self.distractors).logsumexp(-1))[:, None]}
+        top_sizes = [k for k in (5, 16, 32, 64, 128) if f'top{k}_other' in self.targets]
+        top_prob = bool(top_sizes) or 'top32_log_probability' in self.targets
+        need_full = full or 'entropy' in self.targets
+        need_z = top_prob or need_full or 'choice_raw_probability' in self.targets
+        log_z = logits.logsumexp(-1, keepdim=True) if need_z else None
+        if top_prob:
+            top_logp = logits.index_select(1, self.top) - log_z
+            if top_sizes:
+                top = top_logp.exp()
+                views.update({f'top{k}_other': remainder(top, k) for k in top_sizes})
+            if 'top32_log_probability' in self.targets:
+                views['top32_log_probability'] = top_logp[:, :32]
+        if 'choice_raw_probability' in self.targets:
+            views['choice_raw_probability'] = (choice_logits - log_z).exp()
+        if 'top32_centered_logit' in self.targets:
+            views['top32_centered_logit'] = logits.index_select(1, self.top[:32]) - logits.mean(-1, keepdim=True)
+        if need_full:
+            logp = logits - log_z
+            p = logp.exp()
+            if 'entropy' in self.targets:
+                views['entropy'] = -(p*logp).sum(-1, keepdim=True)
         for name, temperature in [('temperature_half', .5), ('temperature_two', 2.)]:
             if name in self.targets:
                 z = logits / temperature
                 scaled_top = (z.index_select(1, self.top) - z.logsumexp(-1, keepdim=True)).exp()
                 views[name] = remainder(scaled_top, 32)
-        arrays = {key: value.cpu().numpy() for key, value in views.items() if key in self.targets
-                  or key in ('choice_probability', 'gold_log_odds')}
+        # The measured token-game path only transfers the requested columns once.
+        packed = torch.cat(list(views.values()), dim=1).cpu().numpy()
+        ends = np.cumsum([value.shape[1] for value in views.values()])
+        arrays = dict(zip(views, np.split(packed, ends[:-1], axis=1)))
         arrays['choice_probability'] = arrays['choice_probability'].astype(np.float64)
         if 'choice_shift' in self.targets:
             arrays['choice_shift'] = arrays['choice_probability'] + .125

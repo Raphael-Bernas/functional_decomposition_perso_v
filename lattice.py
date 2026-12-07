@@ -189,6 +189,47 @@ class _Oracle:
             raise BudgetStop("query_budget", "next coalition exceeds the distinct input budget")
         return rows, keys, inverse.ravel()
 
+    def evaluate_batch(self, rows):
+        self.check()
+        started = time.monotonic()
+        output = np.asarray(self.evaluate(rows))
+        self.oracle_seconds += time.monotonic() - started
+        if output.ndim == 1:
+            output = output[:, None]
+        if (output.ndim != 2 or output.shape[0] != len(rows) or not output.shape[1]
+                or output.dtype.kind not in "fiub" or not np.isfinite(output).all()):
+            raise ValueError("evaluate must return a finite array of shape (batch, channels)")
+        if self.channels is not None and self.channels != output.shape[1]:
+            raise ValueError("evaluate changed its output dimension")
+        self.channels = output.shape[1]
+        self.evaluated_rows += len(rows)
+        self.batches += 1
+        return output.astype(np.result_type(output.dtype, np.float32), copy=False)
+
+    def pooled_values(self, layouts):
+        """Gather cached rows first, then pack the remaining rows into full batches."""
+        values, missing = {}, {}
+        for rows, keys, *_ in layouts:
+            for row, key in zip(rows, keys):
+                if key in values or key in missing:
+                    continue
+                known = self.pinned[key] if key in self.pinned else self.cache.get(key)
+                if known is None:
+                    missing[key] = row
+                else:
+                    values[key] = known
+        self.seen.update(values)
+        keys = list(missing)
+        for start in range(0, len(keys), self.batch_size):
+            batch = keys[start:start+self.batch_size]
+            output = self.evaluate_batch(np.stack([missing[key] for key in batch]))
+            for key, value in zip(batch, output):
+                values[key] = value
+                if self.cache.capacity:
+                    self.cache.put(key, value)
+            self.seen.update(batch)
+        return values
+
     def batches_of(self, rows, keys):
         for first in range(0, len(rows), self.batch_size):
             self.check()
@@ -200,17 +241,7 @@ class _Oracle:
             else:
                 missing = list(range(len(chunk)))
             if missing:
-                started = time.monotonic()
-                output = np.asarray(self.evaluate(rows[first:last][missing]))
-                self.oracle_seconds += time.monotonic() - started
-                if output.ndim == 1:
-                    output = output[:, None]
-                if (output.ndim != 2 or output.shape[0] != len(missing) or not output.shape[1]
-                        or output.dtype.kind not in "fiub" or not np.isfinite(output).all()):
-                    raise ValueError("evaluate must return a finite array of shape (batch, channels)")
-                output = output.astype(np.result_type(output.dtype, np.float32), copy=False)
-                self.evaluated_rows += len(missing)
-                self.batches += 1
+                output = self.evaluate_batch(rows[first:last][missing])
             if len(missing) == len(chunk):
                 if self.cache.capacity:
                     for key, value in zip(chunk, output):
@@ -220,8 +251,6 @@ class _Oracle:
                     values[index] = value
                     self.cache.put(chunk[index], value)
                 output = np.stack(values)
-            if self.channels is not None and self.channels != output.shape[1]:
-                raise ValueError("evaluate changed its output dimension")
             self.channels = output.shape[1]
             self.seen.update(chunk)
             yield first, output
@@ -249,23 +278,36 @@ def _weighted_add(result, counts, index, value):
         result[target] += value if count == 1 else count * value
 
 
-def _hybrid_means(oracle, recipients, anchors, columns, include_columns):
-    """Average over each side without materializing an (N, N, vocabulary) tensor."""
+def _hybrid_layout(oracle, recipients, anchors, columns, include_columns):
     nr, na = len(recipients), len(anchors)
     hybrids = np.broadcast_to(anchors, (nr, *anchors.shape)).copy()
     hybrids[:, :, columns] = recipients[:, None, columns]
     rows, keys, inverse = oracle.prepare(hybrids.reshape(nr * na, -1))
     row_counts = np.bincount(inverse * nr + np.repeat(np.arange(nr), na),
                              minlength=len(rows) * nr).reshape(-1, nr)
+    col_counts = None
     if include_columns:
         col_counts = np.bincount(inverse * na + np.tile(np.arange(na), nr),
                                  minlength=len(rows) * na).reshape(-1, na)
+    return rows, keys, row_counts, col_counts
+
+
+def _hybrid_means(oracle, recipients, anchors, columns, include_columns, prepared=None):
+    """Average over each side, preserving the sorted accumulation order of each subset."""
+    nr, na = len(recipients), len(anchors)
+    if prepared is None:
+        rows, keys, row_counts, col_counts = _hybrid_layout(oracle, recipients, anchors, columns, include_columns)
+        batches = oracle.batches_of(rows, keys)
+    else:
+        (_, keys, row_counts, col_counts), pooled = prepared
+        batches = ((0, [pooled[key] for key in keys]),)
     row = col = None
-    for first, output in oracle.batches_of(rows, keys):
+    for first, output in batches:
         if row is None:
-            row = np.zeros((nr, output.shape[1]), dtype=output.dtype)
+            width, dtype = len(output[0]), output[0].dtype
+            row = np.zeros((nr, width), dtype=dtype)
             if include_columns:
-                col = np.zeros((na, output.shape[1]), dtype=output.dtype)
+                col = np.zeros((na, width), dtype=dtype)
         for index, value in enumerate(output, start=first):
             _weighted_add(row, row_counts, index, value)
             if col is not None:
@@ -276,12 +318,12 @@ def _hybrid_means(oracle, recipients, anchors, columns, include_columns):
     return row, col
 
 
-def _training_component(mask, groups, anchors, truth, components, oracle):
+def _training_component(mask, groups, anchors, truth, components, oracle, prepared=None):
     if mask == (1 << len(groups)) - 1:
         row = truth.copy()
         col = np.broadcast_to(truth.mean(axis=0), truth.shape).copy()
     else:
-        row, col = _hybrid_means(oracle, anchors, anchors, _group_columns(mask, groups), True)
+        row, col = _hybrid_means(oracle, anchors, anchors, _group_columns(mask, groups), True, prepared)
     for subset in submasks(mask, proper=True):
         prior_row, prior_col = components[subset]
         row -= prior_row
@@ -380,7 +422,8 @@ def run_search(anchors, groups, evaluate, *, holdout=None, epsilon=.05, referenc
                guard=None, point_cache_bytes=0, max_component_bytes=1 << 30,
                max_holdout_queries=None, holdout_fraction=.25, focus_indices=(),
                decision_indices=None, projection_indices=None, on_step=None, return_arrays=False,
-               collect_details=False, exhaustive=False, spill_directory=None, max_order=None):
+               collect_details=False, exhaustive=False, spill_directory=None, max_order=None,
+               batch_siblings=False, support_only=False):
     """Run the lattice using whole-bank hybrids and optional independent holdout rows.
 
     ``evaluate`` receives actual integer token rows and returns scalar or vector
@@ -395,6 +438,10 @@ def run_search(anchors, groups, evaluate, *, holdout=None, epsilon=.05, referenc
     ``spill_directory`` makes the component byte limit a resident threshold.
     Further retained components stay in lossless file-backed arrays until the
     end of their phase. The threshold covers retained marginals only.
+    ``batch_siblings`` pools missing inputs among mandatory singletons and among
+    children of a single expanded parent, preserving subset acceptance order.
+    Intermediate query counters include any already issued sibling queries.
+    ``support_only`` omits optional post-search diagnostics for timed fits.
     """
     if max_order is not None and (not isinstance(max_order, int) or max_order < 1 or exhaustive):
         raise ValueError("max_order must be a positive integer in a non-exhaustive search")
@@ -415,6 +462,8 @@ def run_search(anchors, groups, evaluate, *, holdout=None, epsilon=.05, referenc
         raise ValueError("max_seconds must be finite and positive")
     if exhaustive and reference_cutoff:
         raise ValueError("exhaustive search requires reference_cutoff=False")
+    if support_only and (return_arrays or collect_details or holdout is not None):
+        raise ValueError("support_only is for searches without held-out or detailed outputs")
 
     spill = (_ComponentSpill(spill_directory, max_component_bytes)
              if spill_directory is not None and max_component_bytes is not None else None)
@@ -423,7 +472,8 @@ def run_search(anchors, groups, evaluate, *, holdout=None, epsilon=.05, referenc
                            batch_size, max_queries, max_nodes, max_seconds, deadline, guard,
                            point_cache_bytes, max_component_bytes, max_holdout_queries,
                            holdout_fraction, focus_indices, decision_indices, projection_indices,
-                           on_step, return_arrays, collect_details, exhaustive, spill, max_order)
+                           on_step, return_arrays, collect_details, exhaustive, spill, max_order,
+                           batch_siblings, support_only)
     finally:
         if spill is not None:
             spill.close()
@@ -433,7 +483,7 @@ def _run_search(anchors, groups, evaluate, holdout, epsilon, reference_cutoff, b
                 max_queries, max_nodes, max_seconds, deadline, guard, point_cache_bytes,
                 max_component_bytes, max_holdout_queries, holdout_fraction, focus_indices,
                 decision_indices, projection_indices, on_step, return_arrays, collect_details,
-                exhaustive, spill, max_order):
+                exhaustive, spill, max_order, batch_siblings, support_only):
 
     start = time.monotonic()
     end = start + max_seconds if max_seconds is not None else None
@@ -461,14 +511,14 @@ def _run_search(anchors, groups, evaluate, holdout, epsilon, reference_cutoff, b
             on_step(event)
         return mse
 
-    def add(mask, mandatory=False, last_singleton=False):
+    def add(mask, mandatory=False, last_singleton=False, prepared=None):
         nonlocal computed, memory, initial_complete
         oracle.check()
         if max_nodes is not None and computed >= max_nodes:
             raise BudgetStop("node_budget", "computed subset budget reached")
         if spill is None and max_component_bytes is not None and memory + 2 * truth.nbytes > max_component_bytes:
             raise BudgetStop("memory_budget", "retained marginal workspace budget reached")
-        row, col = _training_component(mask, groups, anchors, truth, components, oracle)
+        row, col = _training_component(mask, groups, anchors, truth, components, oracle, prepared)
         computed += 1
         energy = _energy(row)
         retained = mandatory or not reference_cutoff or energy > 1e-8 * variance
@@ -489,6 +539,36 @@ def _run_search(anchors, groups, evaluate, holdout, epsilon, reference_cutoff, b
             initial_complete = True
         return progress(mask, retained, potential, energy)
 
+    def add_block(masks, mandatory=False):
+        """Only batch nodes whose evaluation is already required by this expansion."""
+        nonlocal mse
+        first = 0
+        while first < len(masks):
+            count = 1
+            if batch_siblings:
+                # Bound transient layouts and oracle results even with long sequences
+                # or a full vocabulary. Keep at least one node on the streaming path.
+                n = len(anchors)
+                per_node = n*n * (3*anchors[0].nbytes + truth[0].nbytes + 16*n + 160)
+                count = min(len(masks)-first, max(1, (8 << 20) // per_node))
+                if max_nodes is not None:
+                    count = min(count, max(1, max_nodes-computed))
+                if max_queries is not None:
+                    count = min(count, max(1, (max_queries-len(oracle.seen)) // (n*n)))
+                if spill is None and max_component_bytes is not None:
+                    count = min(count, max(1, (max_component_bytes-memory) // (2*truth.nbytes)))
+            if count == 1:
+                mse = add(masks[first], mandatory, mandatory and first+1 == len(masks))
+            else:
+                batch = masks[first:first+count]
+                layouts = [_hybrid_layout(oracle, anchors, anchors, _group_columns(mask, groups), True)
+                           for mask in batch]
+                pooled = oracle.pooled_values(layouts)
+                for j, (mask, layout) in enumerate(zip(batch, layouts), start=first+1):
+                    mse = add(mask, mandatory, mandatory and j == len(masks), (layout, pooled))
+                del pooled, layouts, layout
+            first += count
+
     reason = None
     try:
         truth = oracle.values(anchors)
@@ -505,19 +585,20 @@ def _run_search(anchors, groups, evaluate, holdout, epsilon, reference_cutoff, b
         prediction = row.copy()
         computed, memory = 1, truth.nbytes + row[0].nbytes
         mse = progress(0, True)
-        for index in range(len(groups)):
-            mse = add(1 << index, mandatory=True, last_singleton=index + 1 == len(groups))
+        add_block([1 << index for index in range(len(groups))], mandatory=True)
         full_size = 1 << len(groups)
         while frontier and (len(components) < full_size if exhaustive else mse > epsilon * variance):
             oracle.check()
             _, _, parent = heappop(frontier)
             expanded += 1
+            eligible = []
             for index in range(len(groups)):
                 child = parent | (1 << index)
                 if child != parent:
                     candidates[child] += 1
                     if candidates[child] == child.bit_count():
-                        mse = add(child)
+                        eligible.append(child)
+            add_block(eligible)
         if exhaustive and len(components) == full_size:
             status = "exhaustive"
         else:
@@ -542,7 +623,7 @@ def _run_search(anchors, groups, evaluate, holdout, epsilon, reference_cutoff, b
         result['exhaustive_requested'] = True
         result['exhaustive_complete'] = status == 'exhaustive'
         result['converged'] = status == 'exhaustive' and mse <= epsilon * variance
-    if prediction is not None:
+    if prediction is not None and not support_only:
         result.update(training=_evaluated_quality(truth, prediction, decisions, projection),
                       orders=_order_summary(components, energies, truth, variance),
                       native=_native_summary(components, truth, prediction, groups, focus, collect_details))

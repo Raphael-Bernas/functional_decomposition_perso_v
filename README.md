@@ -118,3 +118,5 @@ The fixed additive shift adds $0.125$ to every choice-probability coordinate. In
 Use the prompt as the independent unit for effect estimates. Summarize paired differences within the same prompts across methods. Output views have different units, so compare raw distances within a common output view or after a common projection. Logical distinct model-input counts describe each condition, and measured model rows describe the work actually done with reuse across conditions.
 
 Interaction order counts the groups in a retained term. Order summaries report term counts, mean squared contribution energy and cumulative or incremental reconstruction after adding terms in order. With dependent inputs the terms can overlap or cancel, so the sum of squared term energies is descriptive rather than an additive share of explained variance. Use incremental reconstruction on the same evaluation rows to compare what each interaction order adds.
+
+The [token length and interaction-order study](SCALING.md) adds up to 128 editable positions, SPEX, and native Interpreto sensitivity.

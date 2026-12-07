@@ -1,0 +1,4 @@
+-r requirements-compare.txt
+# Shared Fourier-query adapter validated against these shapiq dependencies.
+sparse-transform==0.2.1
+galois==0.4.12

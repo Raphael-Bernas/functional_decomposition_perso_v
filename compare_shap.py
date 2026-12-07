@@ -21,6 +21,10 @@ class UnidentifiableDesign(ValueError):
     """The coalition budget or actual sampled design cannot identify this fit."""
 
 
+class InvalidEstimate(ArithmeticError):
+    """Finite game outputs produced nonfinite estimator coefficients or predictions."""
+
+
 def _boolean_masks(indices, n):
     return ((indices[:, None] >> np.arange(n)) & 1).astype(bool)
 
@@ -83,6 +87,7 @@ def _sample_fsii(game, n, k, budget, seed, shapiq):
     # In 1.4.1 the approximation API is scalar. Retain its own sample,
     # regression matrix and weights to solve additional RHS simultaneously.
     from shapiq.approximator.regression.base import _get_regression_matrices
+    from compare_shap_sampled import coalition_ids
 
     columns = sum(comb(n, size) for size in range(k + 1))
     if budget < columns:
@@ -106,7 +111,7 @@ def _sample_fsii(game, n, k, budget, seed, shapiq):
         return values.reshape(len(values), -1)[:, 0]
 
     reference = estimator.approximate(budget=budget, game=first_channel)
-    support = np.empty(columns, dtype=np.int64)
+    support = np.empty(columns, dtype=np.int64 if n < 64 else object)
     scalar = np.empty(columns, dtype=np.float64)
     for interaction, column in estimator.interaction_lookup.items():
         support[column] = sum(1 << i for i in interaction)
@@ -127,7 +132,7 @@ def _sample_fsii(game, n, k, budget, seed, shapiq):
     order = np.argsort(support)
     sample = estimator._sampler.coalitions_matrix
     info = dict(backend='shapiq.RegressionFSII/shared-design', coalitions=len(sample),
-                sampled_masks=(sample @ (1 << np.arange(n))).tolist(),
+                sampled_masks=coalition_ids(sample),
                 game_seconds=game_seconds, exact=False, design_rank=columns)
     return support[order], coefficients[order].reshape((columns,) + values.shape[1:]), info
 
