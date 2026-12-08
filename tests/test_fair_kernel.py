@@ -128,3 +128,18 @@ def test_progressive_lower_orders_against_pinned_native_on_same_maximum_order_sa
             ref=[sum(coeff[term] for term in est.interaction_lookup if all(mask & (1<<p) for p in term))
                  for mask in probes]
             np.testing.assert_allclose(out['by_order'][k]['prediction'][:,i,j],ref,rtol=1e-6,atol=5e-7)
+
+
+def test_failed_shared_check_preserves_independent_fit(monkeypatch):
+    import fair_kernel
+    original = fair_kernel._shared_orders
+    def perturbed(*args):
+        by_order, seconds, masks, values = original(*args)
+        by_order[1]['prediction'] += .1
+        return by_order, seconds, masks, values
+    monkeypatch.setattr(fair_kernel,'_shared_orders',perturbed)
+    table=np.array([.1,.4,.5,.9]).reshape(4,1,1)
+    result=fair_kernel.kernel_orders(table,[0,3],13,strict=False)
+    assert not result['by_order'][1]['shared_verified']
+    assert result['by_order'][2]['shared_verified']
+    np.testing.assert_allclose(result['by_order'][1]['standalone_prediction'][:,0,0],[.1,.9])

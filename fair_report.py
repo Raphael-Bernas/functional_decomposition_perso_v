@@ -82,13 +82,16 @@ def collect(out):
             if not path.exists():
                 continue
             record=load(path)
+            joint_status = ('numeric_limit' if any(not item.get('shared_verified',True)
+                           for item in record['by_order'].values()) else record['status'])
             all_orders.append(dict(key,method='kernel_full_shared' if name=='kernel-full' else method,
-                                   seconds=record['all_orders_seconds'],status=record['status']))
+                                   seconds=record['all_orders_seconds'],status=joint_status))
             for r,value in record['by_order'].items():
                 row(method,r,value['scores'],value['seconds'],record['model_rows'])
                 if name=='kernel-full':
                     row('kernel_full_shared',r,value['shared_scores'],
-                        record['table_seconds']+value['shared_prefix_seconds'],record['model_rows'])
+                        record['table_seconds']+value['shared_prefix_seconds'],record['model_rows'],
+                        fit_status='ok' if value.get('shared_verified',True) else 'numeric_limit')
         p_shared=folder/'kernel-economic-shared.json'
         if p_shared.is_file():
             shared=load(p_shared)
@@ -100,10 +103,11 @@ def collect(out):
                 full_path=folder/'kernel-full.json'
                 if full_path.exists():
                     full=load(full_path)
-                    all_orders.append(dict(key,method='kernel_sampled_shared',seconds=full['all_orders_seconds'],status='same_as_full'))
+                    verified=all(v.get('shared_verified',True) for v in full['by_order'].values())
+                    all_orders.append(dict(key,method='kernel_sampled_shared',seconds=full['all_orders_seconds'],status='same_as_full' if verified else 'numeric_limit'))
                     for r,item in full['by_order'].items():
                         row('kernel_sampled_shared',r,item['shared_scores'],full['table_seconds']+item['shared_prefix_seconds'],
-                            full['model_rows'],fit_status='same_as_full')
+                            full['model_rows'],fit_status='same_as_full' if item.get('shared_verified',True) else 'numeric_limit')
             else:
                 for r in range(1,key['d_prime']+1):
                     row('kernel_sampled_shared',r,{},None,shared['cost']['model_rows'],fit_status=shared['status'],reason=shared.get('reason'))
@@ -328,7 +332,7 @@ def joint_costs(rows):
                 continue
             for name in ('kernel_full_shared','kernel_sampled_shared','sobol_exact'):
                 y=entries.get(name)
-                if y and y['seconds']>0:
+                if y and y['status'] in ('ok','same_as_full') and y['seconds']>0:
                     output.append(dict(case=case,condition=condition,d_prime=x['d_prime'],lattice=family,
                         comparator=name,lattice_seconds=x['seconds'],comparator_seconds=y['seconds'],
                         time_ratio=x['seconds']/y['seconds']))

@@ -6,7 +6,7 @@ from time import perf_counter
 
 import numpy as np
 
-from compare_shap import fit_shapiq, SHAPIQ_VERSION, UnidentifiableDesign
+from compare_shap import fit_shapiq, SHAPIQ_VERSION, UnidentifiableDesign, InvalidEstimate
 from compare_shap_sampled import coalition_ids
 from scaling_methods import _decode
 
@@ -106,7 +106,7 @@ def _shared_orders(game, probes, seed, d, budget):
     return outputs, perf_counter()-started, masks, responses
 
 
-def kernel_orders(table, probe_masks, seed):
+def kernel_orders(table, probe_masks, seed, *, strict=True):
     """Fit every admissible order, both independently and progressively.
 
     The caller pays for its complete cube of real model predictions separately.
@@ -136,7 +136,8 @@ def kernel_orders(table, probe_masks, seed):
         # The pinned solver uses 1e8 boundary weights in its normal equations.
         # Different BLAS reduction orders in equivalent multiple-RHS solves can
         # move probability outputs by a few 1e-8. Never silently accept a failed check.
-        if not np.allclose(result['prediction'], standalone, rtol=1e-6, atol=5e-7):
+        result['shared_verified'] = bool(np.allclose(result['prediction'], standalone, rtol=1e-6, atol=5e-7))
+        if strict and not result['shared_verified']:
             raise ValueError(f'Kernel solvers disagree at order {degree}, max difference '
                              f'{result["max_abs_difference"]:.3g}')
         result['standalone_prediction'] = standalone
@@ -171,7 +172,7 @@ def progressive_sampled_kernel(game, d, probe_masks, seed, budget):
     pinned, info = sampled_kernel(replay,d,d,probes,seed,budget)
     max_error = float(np.max(np.abs(pinned-outputs[d]['prediction'])))
     if not np.allclose(pinned,outputs[d]['prediction'],rtol=1e-6,atol=5e-7):
-        raise ValueError(f'Sampled shared and official Kernel differ at maximum degree: {max_error:.3g}')
+        raise InvalidEstimate(f'Sampled shared and official Kernel differ at maximum degree: {max_error:.3g}')
     return dict(by_order=outputs, status='ok', rank_sufficient=True, shared_seconds=elapsed,
                 max_abs_difference=max_error,
                 verification_seconds=perf_counter()-verification_start, max_order=d,

@@ -134,7 +134,7 @@ def grid_part(data,truth,out,batch,guard):
                   all_orders_seconds=table_seconds+transform+sum(times.values())))
     if not (out/'kernel-full.json').is_file():
         guard()
-        result=kernel_orders(table,masks,data['seed'])
+        result=kernel_orders(table,masks,data['seed'],strict=False)
         by={}
         saved={}
         for r,row in result['by_order'].items():
@@ -143,7 +143,7 @@ def grid_part(data,truth,out,batch,guard):
             saved[f'standalone_{r}']=standalone
             saved[f'shared_{r}']=shared
             by[r]=dict(row,seconds=table_seconds+row['standalone_seconds'],
-                       scores=assess(truth,standalone),shared_scores=assess(truth,shared))
+                       scores=assess(truth,standalone),shared_scores=assess(truth,shared) if row['shared_verified'] else {})
         save_arrays(out/'kernel-full-predictions.npz',**saved)
         save_json(out/'kernel-full.json',dict(cost,status='ok',by_order=by,
                   all_orders_seconds=table_seconds+result['shared_seconds'],backend=result['backend']))
@@ -194,7 +194,8 @@ def economical_all_orders(data,truth,out,batch,guard):
             for r,row in predictions.items()}
         record=dict(result,status='ok',by_order=by,all_orders_seconds=result['shared_seconds'])
     except (UnidentifiableDesign,InvalidEstimate,np.linalg.LinAlgError) as exc:
-        record=dict(status='unidentifiable',reason=str(exc),seconds=monotonic()-start)
+        status='numeric_limit' if isinstance(exc,InvalidEstimate) else 'unidentifiable'
+        record=dict(status=status,reason=str(exc),seconds=monotonic()-start)
     save_json(path,dict(record,budget=budget,cost=meter.cost(data['length'])))
 
 
