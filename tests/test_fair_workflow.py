@@ -14,6 +14,48 @@ from fair_report import collect, paired, recover_incomplete, report, summarize
 from model import PromptOracle
 
 
+def test_previous_runner_resume_keeps_plan_and_rejects_scientific_changes(tmp_path):
+    from hashlib import sha256
+    from fair_resume import _CURRENT, _PREVIOUS, install_run_plan
+
+    root = Path(__file__).resolve().parents[1]
+    current = {p.name: sha256(p.read_bytes()).hexdigest() for p in root.glob('fair*.py')}
+    assert {name: current[name] for name in _CURRENT} == _CURRENT
+    previous = current | _PREVIOUS
+    del previous['fair_resume.py']
+    path = tmp_path / 'plan.json'
+    original = dict(code=previous, hardware='L40S', epsilon=.05)
+    path.write_text(json.dumps(original))
+    expected_bytes = path.read_bytes()
+    proposal = dict(original, code=current)
+    install_run_plan(path, proposal)
+    assert path.read_bytes() == expected_bytes
+    assert json.loads((tmp_path / 'resume-runner.json').read_text())['original'] == _PREVIOUS
+    for changed in (dict(proposal, epsilon=.1), dict(proposal, hardware='4090'),
+                    dict(proposal, code=current | {'fair_lattice.py': 'changed'}),
+                    dict(proposal, code=current | {'fair_comparision.py': 'unknown runner'})):
+        with pytest.raises(ValueError, match='differs from this configuration'):
+            install_run_plan(path, changed)
+
+
+def test_report_holds_its_own_writer_lock(tmp_path, monkeypatch):
+    import fcntl
+    import fair_report
+
+    def check_lock(out, dest):
+        assert out == tmp_path
+        with (dest/'.lock').open('a') as other_report:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(other_report, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    monkeypatch.setattr(fair_report, '_write_report', check_lock)
+    with (tmp_path/'.lock').open('a') as worker:
+        fcntl.flock(worker, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fair_report.report(tmp_path)
+    with (tmp_path/'report'/'.lock').open('a') as next_report:
+        fcntl.flock(next_report, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
 def test_preregistered_geometry_without_observing_scores():
     cases=[]
     jobs=[]
@@ -80,6 +122,7 @@ def test_paper_pipeline_and_interrupted_prefix(tmp_path):
     assert pairs and all(r['n_passages']==1 and r['mean_r2_delta_lo'] is None for r in summarize(pairs))
     report(root)
     assert (root/'report'/'paired_relative_to_stop.csv').exists()
+    assert (root/'report'/'fixed_order_crossover.png').stat().st_size > 0
     recorded=json.loads((out/'lattice.json').read_text())
     (out/'lattice.json').unlink()
     recovered=recover_incomplete(root)

@@ -9,13 +9,17 @@ import platform
 import signal
 import subprocess
 import sys
+import threading
 import time
+from contextlib import contextmanager
 
 from fair_design import design, forecast, source_manifest, SEED
 from models import MODELS, get_model
 
 ROOT = Path(__file__).resolve().parent
 LIMIT = 72 * 3600
+CLOCK_INTERVAL = 5
+CLOCK_WINDOW = 300
 
 
 def load(path):
@@ -44,6 +48,7 @@ def stage(a):
     from fair_condition import additional,economy_part,economical_all_orders,grid_part,lattice_part
     from fair_inputs import construct,get_truth
     from fair_reuse import LegacyResults, PACKAGES
+    from fair_resume import install_run_plan
     from fair_oracle import choose_batch_protocol, fixed_prompt_oracle
     from run import save_json,sha_file
     from scaling import prepare,model_path,code_fingerprint,install_manifest
@@ -58,8 +63,7 @@ def stage(a):
         fcntl.flock(lock,fcntl.LOCK_EX)
         install_manifest(base/(a.profile+'-design.json'),
             dict(passage_manifest_sha256=prior['manifest_sha256'],jobs=jobs,epsilon=.05,seed=SEED))
-    remaining=float(os.environ['FAIR_COMPARISION_REMAINING'])
-    deadline=time.monotonic()+max(0,remaining-35)
+    deadline=float(os.environ['FAIR_COMPARISION_DEADLINE'])-35
     def guard():
         if time.monotonic()>=deadline:
             raise TimeoutError('Global deadline reached')
@@ -70,7 +74,7 @@ def stage(a):
     hardware=torch.cuda.get_device_name() if model.device=='cuda' else platform.machine()+' '+platform.system()
     software={p:version(p) for p in PACKAGES}
     old_code=code_fingerprint()
-    install_manifest(out/'plan.json',dict(model=a.model,revision=get_model(a.model).revision,
+    install_run_plan(out/'plan.json',dict(model=a.model,revision=get_model(a.model).revision,
         device=model.device,hardware=hardware,dtype=str(model.dtype),requested_batch=a.batch_size,
         software=software,old_code=old_code,code={p.name:sha_file(p) for p in [*ROOT.glob('fair*.py'), ROOT/'requirements-fair.txt']},
         common_design=sha_file(base/(a.profile+'-design.json')),forecast=forecast(jobs),
@@ -161,8 +165,57 @@ def read_json_batch(path):
     return load(path)['batch_size']
 
 
-def supervise(a):
+def restart_seconds(ledger):
+    used=ledger.get('seconds',0.)
+    if not ledger.get('active'):
+        return used
+    if 'reserved_seconds' in ledger:
+        return min(LIMIT,max(used,ledger['reserved_seconds']))
+    # Older supervisors had no expiring worker timer. Their last heartbeat alone
+    # cannot bound an orphan worker's time, so preserve the original accounting.
+    return min(LIMIT,used+max(0,time.time()-ledger['updated']))
+
+
+def write_clock(path,deadline,active):
     from run import save_json
+    now=time.monotonic()
+    used=min(LIMIT,max(0.,LIMIT-(deadline-now)))
+    until=min(deadline,now+CLOCK_WINDOW)
+    record=dict(seconds=used,active=active,updated=time.time())
+    if active:
+        record['reserved_seconds']=min(LIMIT,used+max(0.,until-now))
+    save_json(path,record)
+    return until
+
+
+@contextmanager
+def worker_clock(path,deadline,bootstrap_until):
+    # The supervisor and worker share an exclusive file lock. The worker also
+    # owns its timer so an orphan can never spend beyond its durable allowance.
+    stop=threading.Event()
+    def renew():
+        until=write_clock(path,deadline,True)
+        # Arm only *after* the allowance is durable. The previous timer is still
+        # running during renewal. Zero would disable the timer.
+        signal.setitimer(signal.ITIMER_REAL,max(1e-6,until-time.monotonic()))
+    def heartbeat():
+        while not stop.wait(CLOCK_INTERVAL):
+            renew()
+    signal.signal(signal.SIGALRM,signal.SIG_DFL)
+    signal.setitimer(signal.ITIMER_REAL,max(1e-6,bootstrap_until-time.monotonic()))
+    renew()
+    pulse=threading.Thread(target=heartbeat,daemon=True)
+    pulse.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        pulse.join()
+        write_clock(path,deadline,False)
+        signal.setitimer(signal.ITIMER_REAL,0)
+
+
+def supervise(a):
     _,out=folders(a)
     out.mkdir(parents=True,exist_ok=True)
     clock=out/'clock.json'
@@ -172,38 +225,30 @@ def supervise(a):
             print('Already complete.',out)
             return
         ledger=load(clock) if clock.exists() else {}
-        used=ledger.get('seconds',0.)
-        # If both supervisor and worker were killed, conservatively account through this restart.
-        if ledger.get('active'):
-            used=min(LIMIT,used+max(0,time.time()-ledger['updated']))
+        used=restart_seconds(ledger)
         if LIMIT-used<=36:
             raise TimeoutError('The cumulative 72-hour allowance is exhausted. Saved results can still be reported.')
-        start=time.monotonic()
-        def account(active):
-            save_json(clock,dict(seconds=min(LIMIT,used+time.monotonic()-start),active=active,updated=time.time()))
-        account(True)
-        env=dict(os.environ,FAIR_COMPARISION_REMAINING=str(LIMIT-used),NUMBA_NUM_THREADS='1',TOKENIZERS_PARALLELISM='false')
+        deadline=time.monotonic()+LIMIT-used
+        bootstrap_until=write_clock(clock,deadline,True)
+        env=dict(os.environ,FAIR_COMPARISION_DEADLINE=str(deadline),FAIR_COMPARISION_BOOTSTRAP=str(bootstrap_until),
+                 NUMBA_NUM_THREADS='1',TOKENIZERS_PARALLELISM='false')
         with (out/'worker.log').open('a') as log:
             print('Started',datetime.now().astimezone().isoformat(),file=log,flush=True)
             proc=subprocess.Popen([sys.executable,'-u',str(Path(__file__)),*sys.argv[1:],'--worker'],
                 env=env,stdout=log,stderr=subprocess.STDOUT,start_new_session=True,pass_fds=(lock.fileno(),))
             print(f'Worker {proc.pid}. Follow {out / "worker.log"} or use --status.',flush=True)
             try:
-                while proc.poll() is None:
-                    left=LIMIT-used-(time.monotonic()-start)
-                    if left<=0:
-                        raise TimeoutError('72-hour hard maximum reached')
-                    try:
-                        proc.wait(timeout=min(5,left))
-                    except subprocess.TimeoutExpired:
-                        account(True)
+                try:
+                    proc.wait(timeout=max(0.,deadline-time.monotonic()))
+                except subprocess.TimeoutExpired as exc:
+                    raise TimeoutError('72-hour hard maximum reached') from exc
                 if proc.returncode:
                     raise RuntimeError(f'Worker exited {proc.returncode}. See {out / "worker.log"}')
             finally:
                 if proc.poll() is None:
                     os.killpg(proc.pid,signal.SIGKILL)
                     proc.wait()
-                account(False)
+                write_clock(clock,deadline,False)
             print('Finished.',out)
 
 
@@ -234,7 +279,9 @@ def main():
         report(out)
     elif a.worker:
         try:
-            stage(a)
+            with worker_clock(out/'clock.json',float(os.environ['FAIR_COMPARISION_DEADLINE']),
+                              float(os.environ['FAIR_COMPARISION_BOOTSTRAP'])):
+                stage(a)
         except BaseException as exc:
             from run import save_json
             p=out/'progress.json'

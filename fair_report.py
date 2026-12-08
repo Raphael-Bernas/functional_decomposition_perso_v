@@ -1,5 +1,6 @@
 """Paired, passage-weighted comparisons of a full lattice to fixed-order predictors."""
 import csv
+import fcntl
 import json
 from pathlib import Path
 from collections import defaultdict
@@ -301,6 +302,52 @@ def matched_figure(dest,aggregates):
     fig.tight_layout();fig.savefig(dest/'matched_readouts.png',dpi=150);plt.close(fig)
 
 
+def fixed_order_figure(dest, aggregates, coverage):
+    """Compare the full lattice with one independently fitted Kernel order per request."""
+    import matplotlib.pyplot as plt
+
+    methods = [('kernel_sampled', 'Economical sample', '#2166ac', 'o'),
+               ('kernel_full_standalone', 'Complete grid', '#a65319', 's')]
+    rows = {method: {r['order']: r for r in aggregates
+                     if r['lattice'] == 'ksii' and r['comparator'] == method}
+            for method, *_ in methods}
+    scheduled = [r['order'] for r in coverage if r.get('method') == 'lattice_ksii']
+    available = [order for series in rows.values() for order in series]
+    if not available:
+        return
+    orders = list(range(1, max(scheduled + available) + 1))
+    fig, (time_ax, score_ax, counts_ax) = plt.subplots(
+        3, 1, figsize=(8.8, 7.2), sharex=True, constrained_layout=True,
+        gridspec_kw={'height_ratios': [2.2, 2.2, .75]})
+    for j, (method, label, color, marker) in enumerate(methods):
+        series = rows[method]
+        for ax, metric in ((time_ax, 'mean_time_ratio'), (score_ax, 'mean_r2_delta')):
+            values = [series.get(order, {}).get(metric, np.nan) for order in orders]
+            ax.plot(orders, values, color=color, marker=marker, label=label)
+        for order in orders:
+            row = series.get(order)
+            count = f"{row['n_passages']}/{row['n_pairs']}" if row else '0/0'
+            counts_ax.text(order, 1-j, count, ha='center', va='center', color=color, fontsize=8)
+    time_ax.axhline(1, color='.55', linestyle='--', linewidth=1)
+    score_ax.axhline(0, color='.55', linestyle='--', linewidth=1)
+    time_ax.set_ylabel('Lattice time / Kernel time')
+    score_ax.set_ylabel('Lattice R² − Kernel R²')
+    time_ax.legend(title='Standalone KernelSHAP-IQ fit', fontsize=9)
+    counts_ax.set_title('Paired passages / conditions', loc='left', fontsize=9)
+    counts_ax.set_yticks([1, 0], [m[1] for m in methods], fontsize=8)
+    counts_ax.set_ylim(-.5, 1.5)
+    counts_ax.set_xlim(.5, orders[-1]+.5)
+    counts_ax.set_xticks(orders)
+    counts_ax.set_xlabel('Single requested interaction order')
+    counts_ax.tick_params(axis='y', length=0)
+    for spine in counts_ax.spines.values():
+        spine.set_visible(False)
+    fig.suptitle('Full lattice versus one requested KernelSHAP-IQ order\n'
+                 'Matched k-SII readout on fresh donors', fontsize=13)
+    fig.savefig(dest/'fixed_order_crossover.png', dpi=150)
+    plt.close(fig)
+
+
 def first_crossovers(pairs):
     """Report observed first win and lower-order coverage for each paired curve."""
     grouped=defaultdict(list)
@@ -345,6 +392,12 @@ def report(out):
         raise FileNotFoundError(f'No run directory at {out}')
     dest=out/'report'
     dest.mkdir(exist_ok=True)
+    with (dest/'.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        _write_report(out, dest)
+
+
+def _write_report(out, dest):
     rows,events,status,sensitivity,all_orders=collect(out)
     pairs=paired(rows)
     aggregates=summarize(pairs)
@@ -380,4 +433,5 @@ def report(out):
         fig.suptitle('Full converged lattice cost at every order')
         fig.tight_layout();fig.savefig(dest/'cost_and_fidelity.png',dpi=150);plt.close(fig)
         matched_figure(dest,aggregates)
+        fixed_order_figure(dest,aggregates,coverage)
     print(json.dumps(counts),flush=True)
