@@ -1,0 +1,2 @@
+-r requirements-scaling.txt
+nltk>=3.9,<4

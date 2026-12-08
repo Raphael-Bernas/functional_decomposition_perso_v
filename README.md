@@ -4,6 +4,8 @@ This study measures how well an empirical lattice search reconstructs the next-t
 
 The [top-128 comparison](COMPARISON.md) measures reconstruction R² and runtime at maximum interaction orders 1–5 for the lattice, five shapiq arms, and exact Sobol ANOVA. It also compares Interpreto's first and total sensitivities with their exact values.
 
+The convergence study fits one unrestricted lattice per token game and compares its order readouts, physical input counts and wall time with KernelSHAP-IQ and exact Sobol–ANOVA. It has a separate launcher and result directory. [Fair comparison protocol and commands](FAIR_COMPARISION.md)
+
 ## Set up on the remote machine
 
 Use Python 3.11 or newer on Linux or macOS. On a CUDA host, install a PyTorch build compatible with the host's NVIDIA driver before installing the remaining dependencies. Use the checkout of this project as the working directory. [PyTorch installation selector](https://pytorch.org/get-started/locally/)
