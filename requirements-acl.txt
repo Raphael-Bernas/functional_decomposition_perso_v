@@ -1,0 +1,12 @@
+# The Qwen audit does not require the other studies' parsing or lexical resources.
+numpy>=1.26,<3
+torch>=2.6,<3
+transformers>=5.19,<6
+huggingface_hub>=0.34,<2
+safetensors>=0.5
+pyarrow>=17
+shapiq==1.4.1
+scipy>=1.11,<2
+threadpoolctl>=3,<4
+pandas>=2,<4
+matplotlib>=3.8,<4

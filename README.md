@@ -6,6 +6,8 @@ The [top-128 comparison](COMPARISON.md) measures reconstruction R² and runtime 
 
 The convergence study fits one unrestricted lattice per token game and compares its order readouts, physical input counts and wall time with KernelSHAP-IQ and exact Sobol–ANOVA. It has a separate launcher and result directory. [Fair comparison protocol and commands](FAIR_COMPARISION.md)
 
+The Qwen token study tests whether discovered word-group interactions transfer to new lexical items and how the lattice fares on independently measured high-order responses. [Qwen study protocol, launch and results](ACL_STUDY.md)
+
 ## Set up on the remote machine
 
 Use Python 3.11 or newer on Linux or macOS. On a CUDA host, install a PyTorch build compatible with the host's NVIDIA driver before installing the remaining dependencies. Use the checkout of this project as the working directory. [PyTorch installation selector](https://pytorch.org/get-started/locally/)
