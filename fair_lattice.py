@@ -10,9 +10,9 @@ from time import monotonic
 import numpy as np
 
 from fair_oracle import FairDonorGame, FairRowOracle
-from lattice import _energy, _group_columns, _hybrid_layout, _Oracle, _PointCache, _token_rows
+from lattice import BudgetStop, _energy, _group_columns, _hybrid_layout, _Oracle, _PointCache, _token_rows
 from lattice import _variance, submasks
-from scaling_eval import bits
+from scaling_eval import FitExpired, FitLimit, bits
 
 
 class _SharedPointCache:
@@ -203,7 +203,8 @@ def readouts(support, coefficients, probe_masks, dimension, orders=None):
 
 def fit_lattice(anchors, recipients, groups, evaluate, probe_masks, *, epsilon=.05,
                 reference_cutoff=True, batch_size=16, deadline=None, counters=None,
-                on_checkpoint=None, include_coefficients=False, return_predictions=True):
+                on_checkpoint=None, include_coefficients=False, return_predictions=True,
+                recipient_donors=None, monitor_epsilons=()):
     """Run the original unrestricted search and maintain a predictor at paid blocks.
 
     evaluate must map integer model input rows to a fixed finite vector; preferably
@@ -218,13 +219,18 @@ def fit_lattice(anchors, recipients, groups, evaluate, probe_masks, *, epsilon=.
     info as JSON. Projected order curves and sensitivity indices are computed by
     readouts(). Use return_predictions=False if readouts will already decode the
     canonical predictions. Natural frontier exhaustion is distinct from epsilon convergence.
+    recipient_donors optionally supplies the fixed background for extracting the
+    recipient coefficients. It does not participate in the anchor-bank search.
+    monitor_epsilons records the first normal search boundary at each tolerance.
     """
     a, x, groups = _validated(anchors, recipients, groups)
     d, n = len(groups), len(a)
     probes = [int(m) for m in probe_masks]
+    tolerances = sorted(set(float(v) for v in monitor_epsilons))
     if (not isfinite(epsilon) or epsilon < 0 or batch_size < 1 or
+            any(not isfinite(v) or v < epsilon for v in tolerances) or
             any(m < 0 or m.bit_length() > d for m in probes)):
-        raise ValueError('Invalid epsilon, batch size or probe mask')
+        raise ValueError('Invalid epsilon, monitoring tolerance, batch size or probe mask')
     started = monotonic()
     callback_seconds = 0.
     def elapsed():
@@ -235,15 +241,20 @@ def fit_lattice(anchors, recipients, groups, evaluate, probe_masks, *, epsilon=.
     # The physical evaluator owns the cross-search-and-recipient response cache.
     cache = _SharedPointCache(evaluate) if isinstance(evaluate, FairRowOracle) else _PointCache(0)
     oracle = _Oracle(evaluate, cache, batch_size, None, None, None, check)
-    game = FairDonorGame(a, x, groups, evaluate)
+    if recipient_donors is None:
+        donors = a
+    else:
+        donors, _, _ = _validated(recipient_donors, x, groups)
+    game = FairDonorGame(donors, x, groups, evaluate)
     full = (1 << d)-1
     anchor_terms, coefficients, milestones = {}, {}, {}
     candidates, frontier, paid_blocks, visits = Counter(), [], [], []
-    truth = variance = mse = None
+    truth = variance = mse = paid_mse = None
+    threshold_stops = {}
     computed = expanded = 0
 
-    def buy(masks):
-        nonlocal callback_seconds
+    def buy(masks, prefix_mses):
+        nonlocal callback_seconds, paid_mse
         # The whole block has been retained. Pool only required recipient queries.
         for first in range(0, len(masks), 8):
             check()
@@ -260,8 +271,12 @@ def fit_lattice(anchors, recipients, groups, evaluate, probe_masks, *, epsilon=.
                 mark = milestones[degree]
                 mark.setdefault('first_paid_seconds', stamp)
                 mark['last_paid_seconds'] = stamp
+            # Search may have evaluated a larger sibling block. Only this prefix
+            # has both anchor and recipient coefficients at this checkpoint.
+            paid_mse = prefix_mses[first+len(block)-1]
             event = dict(paid_count=len(coefficients), elapsed_seconds=stamp,
-                         anchor_mse=mse, computed_nodes=computed, expanded_nodes=expanded)
+                         anchor_mse=paid_mse, anchor_variance=variance,
+                         computed_nodes=computed, expanded_nodes=expanded)
             if counters is not None:
                 event['cost'] = dict(counters())
             paid_blocks.append(event)
@@ -283,7 +298,7 @@ def fit_lattice(anchors, recipients, groups, evaluate, probe_masks, *, epsilon=.
             layouts = {m: _hybrid_layout(oracle, a, a, _group_columns(m, groups), True)
                        for m in batch if m != full}
             pooled = oracle.pooled_values(layouts.values())
-            retained = []
+            retained, prefix_mses = [], []
             for mask in batch:
                 check()
                 if mask == full:
@@ -310,10 +325,22 @@ def fit_lattice(anchors, recipients, groups, evaluate, probe_masks, *, epsilon=.
                     prediction[:] += row
                     retained.append(mask)
                 mse = _energy(truth-prediction)
+                if keep:
+                    prefix_mses.append(mse)
                 milestones[order].setdefault('first_computed_seconds', elapsed())
                 visits.append(dict(mask=mask, retained=keep, energy=energy,
                                    potential=potential, anchor_mse=mse))
-            buy(retained)
+            buy(retained, prefix_mses)
+
+    def check_thresholds():
+        # A fresh run at a looser epsilon only stops after initialization or a
+        # complete parent expansion, even if a partial block crossed it sooner.
+        for tolerance in tolerances:
+            if tolerance not in threshold_stops and mse <= tolerance*variance:
+                threshold_stops[tolerance] = dict(
+                    paid_count=len(coefficients), elapsed_seconds=elapsed(),
+                    anchor_mse=paid_mse, anchor_variance=variance, computed_nodes=computed,
+                    expanded_nodes=expanded, cost=dict(counters()) if counters else {})
 
     reason = None
     try:
@@ -327,8 +354,9 @@ def fit_lattice(anchors, recipients, groups, evaluate, probe_masks, *, epsilon=.
         computed = 1
         mse = _energy(truth-prediction)
         milestones[0] = dict(order=0, first_explored_seconds=0., first_computed_seconds=elapsed())
-        buy([0])
+        buy([0], [mse])
         add_block([1 << i for i in range(d)], mandatory=True)
+        check_thresholds()
         while frontier and mse > epsilon*variance:
             check()
             _, _, parent = heappop(frontier)
@@ -341,9 +369,15 @@ def fit_lattice(anchors, recipients, groups, evaluate, probe_masks, *, epsilon=.
                     if candidates[child] == child.bit_count():
                         eligible.append(child)
             add_block(eligible)
+            if eligible:
+                check_thresholds()
         status = 'epsilon' if mse <= epsilon*variance else 'frontier_exhausted'
-    except TimeoutError as error:
+    except (TimeoutError, FitExpired) as error:
         status, reason = 'deadline', str(error)
+    except FitLimit as error:
+        status, reason = 'query_budget', str(error)
+    except BudgetStop as error:
+        status, reason = error.status, str(error)
 
     fit_seconds = elapsed()
     support = list(coefficients)
@@ -351,7 +385,8 @@ def fit_lattice(anchors, recipients, groups, evaluate, probe_masks, *, epsilon=.
     info = dict(status=status, reason=reason, converged=status=='epsilon', epsilon=epsilon,
                 reference_cutoff=reference_cutoff, support=support, paid_terms=max(0,len(support)-1),
                 max_order=maximum, complete_singletons=all((1 << i) in coefficients for i in range(d)),
-                anchor_variance=variance, anchor_mse=mse, computed_nodes=computed,
+                anchor_variance=variance, anchor_mse=paid_mse, search_anchor_mse=mse,
+                computed_nodes=computed, threshold_stops=threshold_stops,
                 anchor_retained_nodes=len(anchor_terms), expanded_nodes=expanded,
                 first_order_timing_definition='first explored is before the first eligible block is evaluated',
                 milestones=list(milestones.values()), paid_blocks=paid_blocks, visits=visits,

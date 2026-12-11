@@ -8,3 +8,4 @@ models/
 .env
 .env.*
 *.safetensors
+.venv-proxy/

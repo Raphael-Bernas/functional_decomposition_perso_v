@@ -124,3 +124,5 @@ Use the prompt as the independent unit for effect estimates. Summarize paired di
 Interaction order counts the groups in a retained term. Order summaries report term counts, mean squared contribution energy and cumulative or incremental reconstruction after adding terms in order. With dependent inputs the terms can overlap or cancel, so the sum of squared term energies is descriptive rather than an additive share of explained variance. Use incremental reconstruction on the same evaluation rows to compare what each interaction order adds.
 
 The [token length and interaction-order study](SCALING.md) adds up to 128 editable positions, SPEX, and native Interpreto sensitivity.
+
+The [local token reconstruction benchmark](LOCAL_FRONTIER.md) compares query cost, local fidelity and interaction count on small complete games and on sampled games. It includes a resumable Mac GPU pilot and a calibration step for a shared DEEL design.

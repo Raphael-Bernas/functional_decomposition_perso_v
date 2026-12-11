@@ -57,7 +57,7 @@ def _reading_case(task, identifier, whole_passage, passage, question, choices, c
                  labels, correct, spans, view)
 
 
-def _multirc_cases(path, seed):
+def _multirc_cases(path, seed, *, full_passages=False):
     # The release is whitespace-tokenized. Build the passage from exactly those tokens
     # and keep character offsets in that same rendering. Never extract files to disk.
     with tarfile.open(path, 'r:gz') as archive:
@@ -93,6 +93,18 @@ def _multirc_cases(path, seed):
                 question, candidate = row['query'].split(' || ', 1)
                 question += f'\nCandidate answer: {candidate}\nIs the candidate answer correct?'
                 if not evidence_sets:
+                    continue
+                if full_passages:
+                    spans = sorted({span for group in evidence_sets for span in group})
+                    case = _reading_case('multirc', split+'/'+row['annotation_id'], whole,
+                                        whole, question, ('No', 'Yes'),
+                                        row['classification']=='True', spans, 'whole')
+                    a = case['mutable_span'][0]
+                    sentence_spans = []
+                    for line in lines:
+                        sentence_spans.append((a,a+len(line)))
+                        a += len(line)+1
+                    yield dict(case,sentence_spans=sentence_spans)
                     continue
                 ends = np.cumsum([len(line)+1 for line in lines])-1
                 starts = [0, *(int(end)+1 for end in ends[:-1])]
