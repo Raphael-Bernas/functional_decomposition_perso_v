@@ -194,6 +194,7 @@ def calibrate(model,bundle,work,device,batch_size,minutes):
     signal.setitimer(signal.ITIMER_REAL,minutes*60)
     try:
         resource=load_resources(work,model,device,batch_size)
+        resource.certify_attention = any(c['intervention']=='attention' for c in export['conditions'])
         meta=resource.provenance
         if warm_proxy()!='1.9.0':
             raise ValueError('Unexpected ProxySHAP package')
@@ -211,11 +212,14 @@ def calibrate(model,bundle,work,device,batch_size,minutes):
                 guard()
                 full,informative,length=geometry[c['case']]
                 dims[key(c)]=dict(d=informative if c['intervention'].startswith('informative') else full,L=length)
-                if c['split']=='development' and (c['target_d'],c['intervention']) in ((6,'deletion'),(10,'all_placeholder')):
+                probes={(6,'deletion'),(10,'all_placeholder')}
+                if export.get('profile')=='paper':
+                    probes.add((6,'attention'))
+                if c['split']=='development' and (c['target_d'],c['intervention']) in probes:
                     game=make_game(resource,cases[c['case']],c['intervention'])
                     timing.append(_minor_probes(game,Path(scratch),guard,lambda:minutes*60-(monotonic()-start)))
-        if len(timing)!=2 or not sum(b['truth_tokens'] for b in timing):
-            raise ValueError('Need two complete development calibration cells')
+        if len(timing)!=len(probes) or not sum(b['truth_tokens'] for b in timing):
+            raise ValueError('Missing development calibration cells')
         import torch
         hw=torch.cuda.get_device_name() if device=='cuda' else platform.machine()
         item=stamp(dict(model=model,source=export['sha256'],device=device,batch_size=batch_size,hardware=hw,

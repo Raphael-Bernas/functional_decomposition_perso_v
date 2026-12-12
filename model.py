@@ -89,10 +89,21 @@ class NextTokenModel:
     def logits(self, rows):
         """Score raw scaffold rows, adding any fixed model prefix at inference."""
         start = monotonic()
-        ids = torch.as_tensor(np.asarray(rows), device=self.device, dtype=torch.long)
+        rows = np.asarray(rows)
+        ids = torch.as_tensor(rows, device=self.device, dtype=torch.long)
         if self.bos_token_id is not None:
             ids = torch.cat((ids.new_full((len(ids), 1), self.bos_token_id), ids), dim=1)
-        result = self.model(input_ids=ids, use_cache=False, logits_to_keep=1).logits[:, -1].float()
+        kwargs = {}
+        if (rows < 0).any():
+            if (rows == -1).any() or (rows[:, -1] < 0).any():
+                raise ValueError('Delete -1 sentinels before inference and keep the prediction position visible')
+            # -2-token_id denotes the original token with its key/value hidden. The original
+            # absolute position must survive an internal gap, including an optional BOS.
+            visible = ids >= 0
+            kwargs = dict(attention_mask=visible.long(),
+                          position_ids=torch.arange(ids.shape[1], device=ids.device).expand_as(ids))
+            ids = torch.where(visible, ids, -2-ids)
+        result = self.model(input_ids=ids, use_cache=False, logits_to_keep=1, **kwargs).logits[:, -1].float()
         finite = torch.isfinite(result).all()
         if self.device == 'mps':
             torch.mps.synchronize()

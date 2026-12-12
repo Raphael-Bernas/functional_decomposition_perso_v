@@ -10,7 +10,7 @@ from compare_shap import InvalidEstimate, UnidentifiableDesign
 from frontier_analysis import loss
 from frontier_lattice import run_lattice
 from frontier_methods import fit_comparator, interpreto_sensitivities
-from frontier_protocol import seed_for, SEED
+from frontier_protocol import DIRECT, seed_for, SEED
 from frontier_store import arrays, save
 from scaling_eval import FitLimit, FitExpired
 
@@ -112,7 +112,7 @@ def fit_one(game, audit, val_q, shared, job, directory, guard, key, time_left):
                          coalition_allowance=allowance,design_retries=retries)]
         setup_seconds = time.monotonic()-tick
         info = run_lattice(game.anchors[:size],game.recipient,game.groups,meter.evaluate,
-                           mode='deletion' if law=='deletion' else 'swap',
+                           mode=law if law in DIRECT else 'swap',
                            baseline=game.baseline,epsilon=.01,reference_cutoff=job['variant']=='reference_cutoff',
                            counters=meter.counters,batch_size=game.batch_size,deadline=stop_at)
         # Each natural-stop or intermediate row only sees the prefix that it paid for.

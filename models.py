@@ -30,13 +30,28 @@ MODELS = {
         {'model.safetensors': '1ff795ff6a07e6a68085d206fb84417da2f083f68391c2843cd2b8ac6df8538f'},
     ),
 }
-MODEL_NAMES = (*MODELS, *(spec.hub_id for spec in MODELS.values()))
+# The original three-model design iterates MODELS when reading historical results.
+# Keep that panel fixed, and resolve additional checkpoints only when requested.
+PAPER_MODELS = ('qwen2b', 'llama', 'gemma-base')
+CHECKPOINTS = {
+    **MODELS,
+    'qwen2b': ModelSpec(
+        'qwen2b', 'Qwen/Qwen3.5-2B', '15852e8c16360a2fea060d615a32b45270f8a8fc', 'qwen3_5',
+        {'model.safetensors-00001-of-00001.safetensors':
+         'aa33250c4fc64891ddfaba3a314fd9542ea371843c387178b425fbcc5ed680b1'},
+    ),
+    'gemma-base': ModelSpec(
+        'gemma-base', 'google/gemma-4-E2B', '433813a669639fd7eaa83155828e9000ed357d53', 'gemma4',
+        {'model.safetensors': '76dc84a5a805a2c8b91e9ccc00b8dbf8f4a99bf0d56ab25832f6e6addd4f7f57'},
+    ),
+}
+MODEL_NAMES = (*CHECKPOINTS, *(spec.hub_id for spec in CHECKPOINTS.values()))
 
 
 def get_model(name):
-    if name in MODELS:
-        return MODELS[name]
-    for spec in MODELS.values():
+    if name in CHECKPOINTS:
+        return CHECKPOINTS[name]
+    for spec in CHECKPOINTS.values():
         if name == spec.hub_id:
             return spec
-    raise ValueError(f'Unsupported study model {name!r}. Choose qwen, gemma or llama.')
+    raise ValueError(f'Unsupported study model {name!r}. Choose from {", ".join(CHECKPOINTS)}.')

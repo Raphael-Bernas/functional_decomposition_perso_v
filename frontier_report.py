@@ -250,8 +250,9 @@ def _pilot_findings(dest, rows, pairs, term_pairs, coverage, out):
     n_planned = sum(c['scheduled'] for c in coverage)
     hold = [c for c in coverage if c['scheduled'] and heldout(c)]
     started = sum(c['recorded_rows']>0 for c in coverage if c['scheduled'])
-    done = sum((out/'cases'/c['case']/c['intervention']/'core.done').is_file() or
-               (out/'cases'/c['case']/c['intervention']/'frozen.done').is_file() for c in coverage if c['scheduled'])
+    done = sum(any((out/'cases'/c['case']/c['intervention']/marker).is_file()
+                   for marker in ('core.done','paper_core.done','frozen.done'))
+               for c in coverage if c['scheduled'])
     lines = ['# Local reconstruction results','',
         f'{started}/{n_planned} scheduled conditions have a recorded fit. {done}/{n_planned} have a completed core or frozen condition file. '
         f'{sum(c["recorded_rows"]>0 for c in hold)}/{len(hold)} scheduled evaluation conditions have any result. '
@@ -458,9 +459,9 @@ def _build_report(out):
     counts_temp.write_text(json.dumps(counts, indent=2)+'\n')
     counts_temp.replace(dest/'counts.json')
     about = dest/'README.md.tmp'
-    about.write_text('''# Local token reconstruction pilot
+    about.write_text('''# Local token reconstruction
 
-Start with [the matched results](RESULTS.md) for pilot findings and coverage. exact.csv and sampled.csv contain individual primary fits. fits.csv includes every sensitivity, order slice, numerical failure and partial fit. condition_coverage.csv distinguishes observed from planned conditions; threshold_win_counts.csv gives paired denominators. Each record applies to a single prompt. Keep development cases separate from evaluation cases.
+Start with [the matched results](RESULTS.md) for the published .05 lattice stop and coverage. The paper run also reports validation-selected lattice tolerances in paper_tuned_targets.csv, paper_tuned_displayed_terms.csv and paper_tuned_frontiers.csv. exact.csv and sampled.csv contain individual primary fits. fits.csv includes every sensitivity, order slice, numerical failure and partial fit. condition_coverage.csv distinguishes observed from planned conditions; threshold_win_counts.csv gives paired denominators. Each record applies to a single prompt. Keep development cases separate from evaluation cases.
 
 The local score is one minus squared vector error divided by neighborhood response variance under independent 80% retention. A missing relative score means no measurable variance or no usable predictor. Inspect local_sse, local_sst and status individually. Native epsilon applies to the lattice search anchors. The exact small-game table can reuse the finite cube for scoring; it measures finite-game fidelity. The old global and fresh-donor scores are supplementary.
 

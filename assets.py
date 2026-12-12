@@ -73,6 +73,32 @@ def checkpoint_info(model_dir, requested=None, *, verify_weights=True):
     return spec, spec.manifest() | {'files': files}
 
 
+def checkpoint_path(work_dir, model_key, *, download=False):
+    """Find a prepared, pinned checkpoint, including previously named local folders."""
+    spec = get_model(model_key)
+    directory = Path(work_dir) / 'models'
+    canonical = directory / spec.slug
+    for folder in dict.fromkeys([canonical, *sorted(directory.glob('*'))]):
+        manifest = folder / 'revision.json'
+        if manifest.is_file():
+            try:
+                saved = json.loads(manifest.read_text())
+            except json.JSONDecodeError:
+                if folder == canonical:
+                    raise ValueError(f'Invalid checkpoint manifest: {manifest}') from None
+                continue
+            if not isinstance(saved, dict):
+                if folder == canonical:
+                    raise ValueError(f'Invalid checkpoint manifest: {manifest}')
+                continue
+            if (saved.get('model'), saved.get('revision')) == (spec.hub_id, spec.revision):
+                return folder
+    if download:
+        prepare_model(canonical, spec)
+        return canonical
+    raise FileNotFoundError(f'No prepared {spec.hub_id} at {spec.revision} in {directory}')
+
+
 def prepare_model(model_dir, spec):
     from huggingface_hub import snapshot_download
     from huggingface_hub.errors import GatedRepoError

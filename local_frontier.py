@@ -38,13 +38,14 @@ def write_once(path, value):
 
 
 def status(out):
-    for name in ('clock','progress'):
+    for name in ('clock','progress','report-clock'):
         value = read(out/(name+'.json'))
         if value is not None:
             print(name,json.dumps(value,ensure_ascii=False))
     if (out/'results.sqlite').is_file():
         import sqlite3
         with sqlite3.connect(f'file:{out}/results.sqlite?mode=ro',uri=True) as db:
+            print('Completed fit jobs',db.execute('SELECT count(*) FROM done').fetchone()[0])
             print('Saved fits/checkpoints',db.execute('SELECT count(*) FROM fits').fetchone()[0])
             for i,n in db.execute("SELECT json_extract(payload,'$.status'),count(*) FROM fits GROUP BY 1"):
                 print(f'  {i}: {n}')
@@ -95,11 +96,18 @@ def worker(a,out):
                   ROOT/'scaling_data.py',ROOT/'interventions.py',ROOT/'lattice.py',ROOT/'fair_oracle.py',ROOT/'compare_interpreto.py',ROOT/'dataset.py',ROOT/'assets.py',ROOT/'adapter.py',
                   ROOT/'models.py',ROOT/'scaling_eval.py',ROOT/'requirements-frontier-proxy.txt'})
           if p.name not in ('frontier_report.py','frontier_freeze.py')}
+    if a.profile=='paper':
+        for name in ('paper_run.py','paper_workload.py'):
+            code[name]=hashlib.sha256((ROOT/name).read_bytes()).hexdigest()
     frozen = a.design
     if frozen:
         from frontier_freeze import verify_plan, frozen_jobs
         design=read(frozen)
         verify_plan(design, a.model)
+        if a.profile=='paper':
+            calibrated=design['calibration'][a.model]
+            if calibrated['hardware']!=torch.cuda.get_device_name() or a.batch_size!=calibrated['batch_size']:
+                raise ValueError('Use the same CUDA GPU type and batch size as the calibration')
         cases,conds=design['cases'],design['conditions']
     elif (out/'manifest.json').exists():
         old=read(out/'manifest.json')
@@ -110,6 +118,7 @@ def worker(a,out):
         if a.profile=='smoke':
             conds=conds[:1]
             cases=[c for c in cases if c['id']==conds[0]['case']]
+    res.certify_attention = any(c['intervention']=='attention' for c in conds)
     write_once(out/'manifest.json',dict(**config(a),cases=cases,conditions=conds,
         **({'frozen_sha256': design['sha256']} if frozen else {}),
         packages={n:version(n) for n in ('torch','numpy','shapiq','spacy','transformers')},
@@ -118,6 +127,9 @@ def worker(a,out):
     cases_by_id={c['id']:c for c in cases}
     records=Records(out/'results.sqlite')
     phases=['frozen'] if frozen else ['core'] if a.profile=='smoke' else ['core','frontiers','replication']
+    if a.profile=='paper':
+        from paper_workload import job_stage
+        phases=['paper_core','paper_curve','frozen']
     try:
         with threadpool_limits(limits=1):
             waves=[(phase,conds) for phase in phases]
@@ -162,6 +174,8 @@ def worker(a,out):
                                   game.d<=8 or cond['exact_ten'] and game.d==10)
                         planned=(frozen_jobs(design, cond, a.model, game.d) if frozen else
                                  list(specifications(game.d,cond,phase)))
+                        if a.profile=='paper':
+                            planned=[j for j in planned if job_stage(j)==phase]
                         audit,val_q=prepare_audit(game,sub,cache,guard,complete)
                         save(sub/('planned-'+phase+'.json'),planned)
                         for j,job in enumerate(planned):
@@ -196,14 +210,15 @@ def worker(a,out):
                         save(sub/(phase+'.done'),dict(status='complete',scheduled=len(planned)))
                     finally:
                         cache.close()
-                    if len(subset)<=2 or i==0 or (i+1)%12==0 or i+1==len(conds):
+                    if a.profile!='paper' and (len(subset)<=2 or i==0 or (i+1)%12==0 or i+1==len(conds)):
                         build_report(out)
         progress('complete',conditions=len(conds),phases=phases)
     except EndWindow:
         progress('time_limit',conditions=len(conds))
     finally:
         records.db.close()
-        build_report(out)
+        if a.profile!='paper':
+            build_report(out)
 
 
 def supervise(a,out):
@@ -218,6 +233,8 @@ def supervise(a,out):
         if before.get('status')=='complete':
             print('Existing completed run. Code hashes and model revision are in its manifest.json.')
             status(out)
+            if a.profile=='paper':
+                return final_paper_report(out,lock)
             return 0
         # The heartbeat reserves the next 5 seconds, preventing a crash/restart
         # from silently returning previously spent time to the run.
@@ -225,6 +242,8 @@ def supervise(a,out):
         limit=a.hours*3600
         if before.get('limit_seconds',limit)!=limit:
             raise SystemExit('A resumed run must use the original --hours')
+        if a.profile=='paper' and (spent>=limit or before.get('status')=='time_limit'):
+            return final_paper_report(out,lock)
         if spent>=limit:
             raise SystemExit('Active-time allowance exhausted')
         write_once(out/'launch.json',config(a))
@@ -252,6 +271,8 @@ def supervise(a,out):
                     time.sleep(min(4,max(0,end-time.monotonic())))
                 if proc.poll() is None:
                     status_value='time_limit'
+                elif a.profile=='paper' and time.monotonic()>=end-.5:
+                    status_value='time_limit'
                 elif proc.returncode==0:
                     status_value=read(out/'progress.json',{}).get('stage','failed')
             finally:
@@ -265,13 +286,32 @@ def supervise(a,out):
                         proc.wait()
                 save(out/'clock.json',dict(active=False,pid=None,status=status_value,seconds=min(limit,spent+time.monotonic()-start),
                      limit_seconds=limit,updated=time.time()))
+            if status_value in ('complete','time_limit') and a.profile=='paper':
+                return final_paper_report(out,lock)
             return 0 if status_value in ('complete','time_limit') else proc.returncode or 1
+
+
+def final_paper_report(out,lock):
+    from paper_workload import REPORT_SECONDS
+    from paper_run import bounded
+    ledger=out/'report-clock.json'
+    if read(ledger,{}).get('status')=='complete': return 0
+    args=[sys.executable,'-u',str(ROOT/'local_frontier.py'),*sys.argv[1:],'--report']
+    return bounded(args,ledger,REPORT_SECONDS,lock)
+
+
+def paper_report(out):
+    from frontier_report import build_report
+    from paper_diagnostics import report
+    build_report(out)
+    report(out)
+    print(f'CPU reports written under {out}/report',flush=True)
 
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('model',choices=['qwen','llama','gemma'])
-    parser.add_argument('--profile',choices=['mac-pilot','smoke','deel-study'],default='mac-pilot')
+    parser.add_argument('model',choices=['qwen','llama','gemma','qwen2b','gemma-base'])
+    parser.add_argument('--profile',choices=['mac-pilot','smoke','deel-study','paper'],default='mac-pilot')
     parser.add_argument('--device',choices=['mps','cuda','cpu'],default='mps')
     parser.add_argument('--hours',type=float)
     parser.add_argument('--batch-size',type=int,default=16)
@@ -283,9 +323,9 @@ def main():
     parser.add_argument('--detach',action='store_true',help='Start a detached supervisor and return its PID')
     parser.add_argument('--worker',action='store_true',help=argparse.SUPPRESS)
     a=parser.parse_args()
-    max_hours=72 if a.profile=='deel-study' else 8
+    max_hours=44 if a.profile=='paper' else 72 if a.profile=='deel-study' else 8
     if a.hours is None:
-        a.hours={'mac-pilot':6,'smoke':.5,'deel-study':72}[a.profile]
+        a.hours={'mac-pilot':6,'smoke':.5,'deel-study':72,'paper':44}[a.profile]
     if not 0<a.hours<=max_hours or a.batch_size<1:
         parser.error('Invalid time or batch limit')
     out=(a.output or a.work_dir/'runs'/'local-frontier-v1').resolve()/a.model/a.profile
@@ -295,17 +335,25 @@ def main():
         status(out)
         return
     if a.report:
-        from frontier_report import build_report
-        build_report(out)
+        if a.profile=='paper' and 'PAPER_END' in os.environ:
+            from paper_run import child_watchdog
+            child_watchdog()
+        if a.profile=='paper':
+            paper_report(out)
+        else:
+            from frontier_report import build_report
+            build_report(out)
         return
-    if a.profile=='deel-study' and not a.design:
+    if a.profile in ('deel-study','paper') and not a.design:
         parser.error('--design is required for a shared DEEL comparison')
     if a.design:
-        if a.profile!='deel-study':
+        if a.profile not in ('deel-study','paper'):
             parser.error('--design is only applicable to --profile deel-study')
         from frontier_freeze import verify_plan
         design=read(a.design)
         verify_plan(design,a.model)
+        if a.profile=='paper' and (design.get('protocol')!='paper_run_v1' or design['seconds_limit']>44*3600 or a.device!='cuda'):
+            parser.error('Use the frozen paper_run workload and CUDA hardware')
         if a.hours*3600!=design['seconds_limit']:
             if '--hours' in sys.argv or any(arg.startswith('--hours=') for arg in sys.argv[1:]):
                 parser.error('Use the hard limit in the frozen design')

@@ -54,6 +54,18 @@ def test_local_text_checkpoints_use_final_position_logits(tmp_path, monkeypatch,
     assert runner.counters()['model_rows'] == 2
     torch.testing.assert_close(logits, all_logits[:, -1])
 
+    hidden = rows.copy()
+    hidden[:, 1] = -2-hidden[:, 1]
+    with torch.inference_mode():
+        ids = torch.tensor(prefixed)
+        mask = torch.ones_like(ids)
+        mask[:, 2] = 0  # one BOS before the prompt
+        expected = runner.model(input_ids=ids, attention_mask=mask,
+                                position_ids=torch.arange(ids.shape[1]).expand_as(ids), use_cache=False).logits[:, -1]
+    blocked = runner.logits(hidden)
+    torch.testing.assert_close(blocked, expected)
+    torch.testing.assert_close(blocked[0], blocked[1])  # the only differing token is hidden
+
     targets = ('top5_other', 'full_probability')
     oracle = inference.PromptOracle(runner, rows[0], [8, 9], 1, targets=targets)
     top, full = [oracle.evaluate(target, rows) for target in targets]

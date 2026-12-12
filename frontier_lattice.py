@@ -3,6 +3,7 @@
 import numpy as np
 
 from fair_lattice import fit_lattice
+from frontier_protocol import DIRECT
 from lattice import _token_rows
 
 
@@ -12,9 +13,9 @@ def run_lattice(anchors, recipient, groups, evaluate, *, mode="swap", baseline=N
     """Search the supplied anchor prefix and pay for a frozen recipient predictor.
 
     The driver supplies the same ordered anchors[:2], [:4], or [:8] to all arms.
-    In swap games the predictor averages over these anchors. For direct deletion
-    the *search* still uses their diverse rows; the paid recipient coefficients
-    use the unique all-deleted baseline. Both operations go through evaluate(),
+    In swap games the predictor averages over these anchors. For deletion and
+    fixed-position attention masking the search still uses diverse anchor rows,
+    and the paid recipient coefficients use their unique all-absent baseline. Both go through evaluate(),
     so a cold physical meter charges the distinct inputs needed for either.
 
     Native loss always refers to the search bank. `threshold_stops` gives the
@@ -25,15 +26,15 @@ def run_lattice(anchors, recipient, groups, evaluate, *, mode="swap", baseline=N
     """
     a = _token_rows(anchors)
     x = _token_rows(np.asarray(recipient).reshape(1, -1))
-    if mode not in {"swap", "deletion"}:
+    if mode not in ("swap", *DIRECT):
         raise ValueError(f"Unknown intervention {mode!r}")
     donors = None
-    if mode == "deletion":
+    if mode in DIRECT:
         if baseline is None:
-            raise ValueError("Deletion needs the all-removed recipient baseline")
+            raise ValueError(f"{mode} needs the all-absent recipient baseline")
         donors = _token_rows(np.asarray(baseline).reshape(1, -1))
         if not np.any(np.all(a == donors, axis=1)) or not np.any(np.all(a == x, axis=1)):
-            raise ValueError("The deletion bank must contain the intact and all-removed rows")
+            raise ValueError(f"The {mode} bank must contain the intact and all-absent rows")
     elif baseline is not None:
         raise ValueError("Swap readouts use the supplied anchor bank as their donors")
 

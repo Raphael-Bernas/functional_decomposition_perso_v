@@ -12,12 +12,13 @@ from time import monotonic
 import numpy as np
 
 from dataset import DATASETS, _documents, _parse, choice_token_ids, format_example
+from frontier_protocol import DIRECT
 from scaling_data import _case, _positions, formatted_case, prepare_case
 from scaling_eval import FitLimit
 
 
 INTERVENTIONS = ('all_placeholder', 'all_contextual', 'informative_placeholder',
-                 'informative_contextual', 'deletion', 'all_uniform', 'all_zipf')
+                 'informative_contextual', *DIRECT, 'all_uniform', 'all_zipf')
 CONTENT = {'NOUN', 'PROPN', 'VERB', 'ADJ', 'ADV', 'NUM'}
 NEGATION = {'no', 'not', "n't", 'never', 'none', 'without', 'neither', 'nor'}
 
@@ -34,24 +35,21 @@ class Resources:
     batch_size: int
     provenance: dict
     case_cache: dict = field(default_factory=dict)
+    certify_attention: bool = False
 
 
 def load_resources(work_dir, model_key='qwen', device='auto', batch_size=16):
     """Use the already prepared study checkpoint, parser, WordNet and frequency corpus."""
     import spacy
     from types import SimpleNamespace
-    from assets import checkpoint_info, digest, WORDNET_SHA, WIKITEXT_SHA
+    from assets import checkpoint_info, checkpoint_path, digest, WORDNET_SHA, WIKITEXT_SHA
     from model import NextTokenModel
     from interventions import DonorSampler, WordNet, corpus_frequencies
 
     if batch_size < 1:
         raise ValueError('batch_size must be positive')
     work = Path(work_dir)
-    models = work / 'models'
-    candidates = [p for p in (models / model_key, *sorted(models.glob('*'))) if (p / 'revision.json').exists()]
-    path = next((p for p in candidates if json.loads((p/'revision.json').read_text()).get('model','').lower().split('/')[-1].startswith(model_key)), None)
-    if path is None:
-        raise FileNotFoundError(f'No prepared {model_key} checkpoint in {models}')
+    path = checkpoint_path(work, model_key)
     spec, provenance = checkpoint_info(path, model_key)
     freq = work / 'data/wikitext_train.parquet'
     lex = work / 'lexicons/corpora/wordnet.zip'
@@ -175,9 +173,10 @@ def _informative(nlp, case, offsets, positions):
 
 def _key(row):
     row = np.asarray(row, dtype='<i4')
-    if row.ndim != 1 or (row < -1).any():
-        raise ValueError('A virtual row must contain model IDs or deletion sentinels (-1)')
-    return row[row >= 0].tobytes()
+    if row.ndim != 1:
+        raise ValueError('A physical response key requires a one-dimensional sequence')
+    # -1 is compacted; -2-token_id records both a hidden key and its original position.
+    return row[row != -1].tobytes()
 
 
 def _padded(rows, size):
@@ -223,7 +222,7 @@ def _same_shape_check(points, size, read, guard):
                 passed=bool(diff.max()<=1.e-6 and .5*diff[:,:129].sum(axis=1).max()<=1.e-5))
 
 
-def _certify_model_batch(model, oracle, ids, positions, placeholder, size):
+def _certify_model_batch(model, oracle, ids, positions, placeholder, size, *, attention=False):
     """Certify all physical sequence lengths before a prompt's first fit or shared cache hit."""
     start = monotonic()
     before = model.counters()
@@ -238,6 +237,15 @@ def _certify_model_batch(model, oracle, ids, positions, placeholder, size):
     for removed in range(1,len(positions)+1):
         rows = [np.delete(ids,np.roll(positions,-j)[:removed]) for j in range(min(len(positions),3))]
         samples.append(np.unique(rows,axis=0))
+    if attention:
+        # A visible-only row shares a physical batch with rows having internal gaps.
+        # Include them together so the regression checks both execution paths.
+        points = [ids.copy()]
+        for dropped in (positions[:1], positions[::2], positions):
+            row = ids.copy()
+            row[list(dropped)] = -2-row[list(dropped)]
+            points.append(row)
+        samples.append(np.stack(points))
     def check(n):
         return [dict(length=rows.shape[1],**_same_shape_check(rows,n,read,lambda:None)) for rows in samples]
     tests = check(size)
@@ -331,10 +339,10 @@ class FrontierGame:
         self.groups = tuple((p,) for p in self.positions)
         self.anchors, self.fresh_anchors = anchors, fresh
         fit_keys = {_key(row) for row in anchors}
-        unseen = {_key(row):row for row in fresh if _key(row) not in fit_keys} if intervention!='deletion' else {}
+        unseen = {_key(row):row for row in fresh if _key(row) not in fit_keys} if intervention not in DIRECT else {}
         self.unseen_anchors = np.stack(list(unseen.values())) if unseen else fresh[:0]
         self.recipient = anchors[0].copy()
-        self.baseline = anchors[1].copy() if intervention=='deletion' else None
+        self.baseline = anchors[1].copy() if intervention in DIRECT else None
         self.native_key = _key(self.recipient)
         self.d = len(self.groups)
         self.gold = int(case['correct'])
@@ -359,7 +367,7 @@ class FrontierGame:
             if not 1 <= int(bank) <= len(self.anchors):
                 raise ValueError('Anchor bank prefix outside the fit bank')
             bank = self.anchors[:bank]
-        if self.intervention=='deletion':
+        if self.intervention in DIRECT:
             bank = self.baseline[None,:]
         elif np.asarray(bank).ndim != 2 or np.asarray(bank).shape[1:] != self.recipient.shape or not len(bank):
             raise ValueError('Invalid donor bank')
@@ -403,7 +411,6 @@ class FrontierGame:
 
 
 def _banks(ids, positions, candidates, sampler, intervention, seed):
-    deletion = intervention=='deletion'
     law = dict(placeholder='mask', contextual='coherent',uniform='uniform',zipf='zipf').get(intervention.split('_')[-1])
     fit,fresh = [],[]
     for phase in ('fit','fresh'):
@@ -416,7 +423,12 @@ def _banks(ids, positions, candidates, sampler, intervention, seed):
                 edited = pattern_rng.choice(positions,size=max(1,round(fraction*len(positions))),replace=False)
                 for p in edited:
                     if law!='coherent' or candidates[p]:
-                        row[p] = -1 if deletion else sampler._draw(int(ids[p]),law,candidates[p],1,draw_rng)[0]
+                        if intervention=='deletion':
+                            row[p] = -1
+                        elif intervention=='attention':
+                            row[p] = -2-ids[p]
+                        else:
+                            row[p] = sampler._draw(int(ids[p]),law,candidates[p],1,draw_rng)[0]
             bank.append(row)
         (fit if phase=='fit' else fresh).extend(bank)
     return np.stack(fit), np.stack(fresh)
@@ -425,7 +437,10 @@ def _banks(ids, positions, candidates, sampler, intervention, seed):
 def make_game(resources, case, intervention, seed=20261211):
     if intervention not in INTERVENTIONS:
         raise ValueError(f'Unknown intervention {intervention!r}')
-    if case['id'] not in resources.case_cache:
+    attention = intervention=='attention'
+    certify_attention = attention or resources.certify_attention
+    cache_key = (case['id'], certify_attention)
+    if cache_key not in resources.case_cache:
         from model import PromptOracle
         prepared, geom = prepare_case(case, resources.adapter, 'all')
         informative = _informative(resources.adapter.nlp,case,geom['offsets'],geom['passage_positions'])
@@ -433,11 +448,12 @@ def make_game(resources, case, intervention, seed=20261211):
         targets = {'top128_other','choice_raw_probability'}
         preliminary = PromptOracle(resources.model,prepared.ids,choice,case['correct'],targets=targets)
         protocol = _certify_model_batch(resources.model,preliminary,prepared.ids,geom['passage_positions'],
-                                        int(resources.adapter.sampler.mask_ids[0]),resources.batch_size)
+                                        int(resources.adapter.sampler.mask_ids[0]),resources.batch_size,
+                                        attention=certify_attention)
         oracle = PromptOracle(_NativeAtFixedBatch(resources.model,protocol['batch_size']),prepared.ids,choice,
                               case['correct'],targets=targets)
-        resources.case_cache[case['id']] = (case['text'],prepared,geom,informative,oracle,protocol)
-    original, prep, geom, informative, oracle, protocol = resources.case_cache[case['id']]
+        resources.case_cache[cache_key] = (case['text'],prepared,geom,informative,oracle,protocol)
+    original, prep, geom, informative, oracle, protocol = resources.case_cache[cache_key]
     if original != case['text']:
         raise ValueError('Different text reuses a prompt ID')
     positions = informative if intervention.startswith('informative') else tuple(geom['passage_positions'])
@@ -469,4 +485,8 @@ def make_game(resources, case, intervention, seed=20261211):
         meta['decode_retokenize_checks'] = len(rows)
         meta['decode_retokenize_changed'] = sum(tokenizer.encode(tokenizer.decode(r,clean_up_tokenization_spaces=False),
                                                  add_special_tokens=False)!=r for r in rows)
+    if attention:
+        meta['attention_mask_semantics'] = 'native 2D key visibility; intact token IDs and absolute positions; fixed length'
+        meta['masked_anchor_encoding'] = '-2-token_id means attention_mask=0; nonnegative IDs mean visible'
+        meta['recurrent_steps_preserved'] = resources.model.spec.model_type=='qwen3_5'
     return FrontierGame(resources,case,intervention,positions,anchors,fresh,oracle,geom,meta)

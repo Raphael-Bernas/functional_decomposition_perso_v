@@ -21,6 +21,8 @@ def toy(kind):
     a = np.array([5,1,1,9]); b = np.array([5,7,8,9]); c = np.array([5,3,4,9]);
     if kind=='deletion':
         b = np.array([5,-1,-1,9]); c = np.array([5,-1,1,9]);
+    elif kind=='attention':
+        b = np.array([5,-3,-3,9]); c = np.array([5,-3,1,9]);
     return ToyModelGame(SimpleNamespace(batch_size=10,model=SimpleNamespace(bos_token_id=None)),
         {'id':'toy','correct':1}, kind, (1,2),np.stack([a,b]),np.stack([c,c]),SimpleNamespace(native={}),
         {'d':2,'L_raw':4,'evidence_positions':[2],'offsets':[]},{})
@@ -37,6 +39,19 @@ def test_direct_deletion_deduplicates_distinct_masks_and_pays_native():
     assert g.metadata['evidence_feature_indices']==[1]
     assert g.answer_details([0,3],meter)['choice_correct'].all()
     assert g.values([1],meter,g.fresh_anchors)[0,0]==observed[1,0]
+
+
+def test_direct_attention_retains_repeated_token_positions_and_charges_each_distinct_mask():
+    g=toy('attention')
+    m=g.meter()
+    observed=g.values([0,1,2,3],m)
+    assert m.queries==4 and m.cold_tokens==16
+    assert len(g.physical_keys([0,1,2,3]))==4
+    assert not g.physical_keys([0,1,2]) & toy('deletion').physical_keys([0,1,2,3])
+    assert g.unseen_anchors.shape==(0,4)
+    np.testing.assert_equal(g.values([0,1,2,3],m,g.fresh_anchors),observed)
+    a,_=_banks(g.recipient,g.positions,{},None,'attention',123)
+    np.testing.assert_equal(a[1],g.baseline)
 
 
 def test_swaps_match_analytic_finite_bank_and_do_not_spend_on_failed_batch():

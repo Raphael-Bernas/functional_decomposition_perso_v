@@ -2,7 +2,7 @@
 from pathlib import Path
 import numpy as np
 from frontier_analysis import Audits, probes, truth_floor
-from frontier_protocol import seed_for, SEED
+from frontier_protocol import DIRECT, seed_for, SEED
 from frontier_store import arrays, save
 
 
@@ -11,7 +11,7 @@ def batch_stability(game, guard):
     from time import monotonic
     from frontier_games import _same_shape_check
     full = (1 << game.d) - 1
-    if game.intervention == 'deletion':
+    if game.intervention in DIRECT:
         probes_to_use = [full ^ (1 << i) for i in range(min(3, game.d))]
     else:
         probes_to_use = [0, full, full ^ 1]
@@ -43,7 +43,7 @@ def prepare_audit(game, directory, shared, guard, complete):
     if stability['batch_size'] != game.batch_size or not stability['passed']:
         raise ValueError(f'Physical batch protocol failed its numerical check. See {stability_file}')
     masks, weights = probes(game.d,seed_for(SEED,game.case['id'], game.intervention),complete)
-    if game.intervention == 'deletion':
+    if game.intervention in DIRECT:
         del masks['fresh']
     elif len(game.unseen_anchors):
         masks['fresh_unseen'] = masks['fresh']

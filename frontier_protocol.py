@@ -2,6 +2,7 @@
 from hashlib import sha256
 
 SEED = 20261211
+DIRECT = ('deletion', 'attention')
 MAIN = ('deletion','all_placeholder','informative_contextual','informative_placeholder','all_contextual')
 BUDGETS = tuple(2**i for i in range(4,13))
 
@@ -60,7 +61,7 @@ def specifications(d, condition, phase):
             for method in ('exact_ksii','faithful','sobol','proxyshap'):
                 for r in orders:
                     yield spec(method,'A',r)
-        ceiling = (1<<d)*(1 if condition['intervention']=='deletion' else 8)
+        ceiling = (1<<d)*(1 if condition['intervention'] in DIRECT else 8)
         for b in BUDGETS:
             if b//2 >= ceiling:
                 break
