@@ -42,19 +42,22 @@ def baseline(y):
     return np.broadcast_to(y[-1], y.shape)
 
 
-def comparator_fits(y, keys, val, budgets, case, timing):
+def comparator_fits(y, keys, val, budgets, case, timing, *, replicate=0):
     """Select orders using acquired validation responses. Record all charged input IDs."""
     d = len(y).bit_length() - 1
-    seed = fit_seed(case)
+    seed = fit_seed(case, replicate)
     val_y = y[val]
     val_weights = np.full(len(val), 1 / len(val))
     fixed = np.unique(np.r_[keys[val], keys[-1]])
-    draws = [lru_cache(maxsize=None)(lambda n, fn=fn: fn(d, n, seed)) for fn in (kernel_draw, sobol_draw)]
+    draws = [lru_cache(maxsize=len(budgets))(lambda n, fn=fn: fn(d, n, seed)) for fn in (kernel_draw, sobol_draw)]
+    # Keep only integer masks for pricing. A shapiq sampler owns a larger
+    # collection of design arrays and dictionaries for each candidate size.
+    price_masks = [lru_cache(maxsize=None)(lambda n, draw=draw: (draw(n)[0], None)) for draw in draws]
     for method in METHODS:
         draw = draws[int(method == 'sobol')]
         cache = {}
         for budget in budgets:
-            n = affordable(budget, keys, val, draw)
+            n = affordable(budget, keys, val, price_masks[int(method == 'sobol')])
             if n not in cache:
                 best = baseline(y)
                 order = 0
@@ -170,7 +173,7 @@ def fit_case(folder):
     write_rows(folder/'fits.csv', fits)
 
 
-def proxy_fit(y, physical_ids, validation, budgets, case):
+def proxy_fit(y, physical_ids, validation, budgets, case, *, replicate=0, on_prediction=None):
     """Official isolated order-one XGBoost ProxySHAP and diagnostic raw-tree output.
 
     Validation can select the intact-only fallback using the same +1e-8 rule as
@@ -181,7 +184,7 @@ def proxy_fit(y, physical_ids, validation, budgets, case):
     from frontier_proxy import _worker, _send, _receive, fit_proxy
 
     d = len(y).bit_length() - 1
-    seed = fit_seed(case)
+    seed = fit_seed(case, replicate)
     val = np.asarray(validation, dtype=int)
     keys = np.asarray(physical_ids, dtype=int)
     degree = np.array([m.bit_count() for m in range(len(y))])
@@ -200,7 +203,7 @@ def proxy_fit(y, physical_ids, validation, budgets, case):
         n = affordable(budget, keys, val, draw)
         if n not in cache:
             pred, raw = intact, intact
-            paid = 1
+            bought = np.array([keys[-1]])
             nonzero = 0
             if n:
                 masks, _ = draw(n)
@@ -211,13 +214,18 @@ def proxy_fit(y, physical_ids, validation, budgets, case):
                 pred = _decode_cube(d, support, coef, 'subset', .8)
                 norms = np.linalg.norm(coef, axis=1)
                 nonzero = int(np.sum((support != 0) & (norms > 1e-12*max(1., norms.max()))))
-                paid = len(np.unique(keys[np.r_[masks, val, len(y)-1]]))
+                bought = np.unique(keys[np.r_[masks, val, len(y)-1]])
             val_r2 = local_r2(y[val], pred[val], val_weights)
             keep = n > 0 and val_r2 > local_r2(y[val], intact[val], val_weights) + 1e-8
-            cache[n] = dict(order=int(keep), queries=paid, native_nonzero=nonzero if keep else 0,
-                            score=local_r2(y, pred if keep else intact, weights),
+            selected = pred if keep else intact
+            stats = dict(order=int(keep), queries=len(bought), native_nonzero=nonzero if keep else 0,
+                            score=local_r2(y, selected, weights),
                             proxy_attribution_score=local_r2(y,pred,weights),
                             proxy_raw_score=local_r2(y,raw,weights), fitted_order=int(n > 0))
-        assert cache[n]['queries'] <= budget
-        rows.append(dict(case=case, method='proxyshap', budget=budget, selector_budget=n, **cache[n]))
+            cache[n] = (stats, selected if on_prediction else None, bought)
+        stats, pred, bought = cache[n]
+        assert stats['queries'] <= budget
+        if on_prediction is not None:
+            on_prediction(budget, pred, bought)
+        rows.append(dict(case=case, method='proxyshap', budget=budget, selector_budget=n, **stats))
     return rows

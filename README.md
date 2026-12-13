@@ -12,6 +12,8 @@ The [paper run](PAPER_RUN.md) measures local reconstruction, inference evaluatio
 
 The eight-token deletion replication compares intact-centered and original InterQAt with KernelSHAP-IQ, SVARM-IQ, Faithful Shapley, signed Sobol–ANOVA and first-order ProxySHAP on up to 48 new passages shared across those three models. It produces separate reconstruction and resource tables. [Deletion study and launch commands](DELETION_STUDY.md)
 
+The extended Qwen study tests 8, 9 and 10 editable positions on fresh passages with two randomized designs. It sizes the workload on the assigned GPU to target seven active hours and saves each completed grid and fit. [Extended study and Mac launch command](EXTENDED_DELETION.md)
+
 ## Set up on the remote machine
 
 Use Python 3.11 or newer on Linux or macOS. On a CUDA host, install a PyTorch build compatible with the host's NVIDIA driver before installing the remaining dependencies. Use the checkout of this project as the working directory. [PyTorch installation selector](https://pytorch.org/get-started/locally/)

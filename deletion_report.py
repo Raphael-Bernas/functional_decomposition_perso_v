@@ -96,11 +96,11 @@ def diagnose(y, pred, validation, native_basis, compact=False):
     y = np.asarray(y, dtype=float)
     pred = np.asarray(pred, dtype=float)
     val = np.asarray(validation, dtype=int)
-    if (y.ndim != 2 or y.shape != pred.shape or len(y) != 256 or
+    if (y.ndim != 2 or y.shape != pred.shape or len(y) not in (256, 512, 1024) or
             not np.isfinite(y).all() or not np.isfinite(pred).all() or
             val.ndim != 1 or not len(val) or np.any((val < 0) | (val >= len(y)))):
-        raise ValueError("Expected a complete finite 256-mask game, predictor and validation positions")
-    degree, weights, removed, product = geometry(8)
+        raise ValueError("Expected a complete finite 8-, 9- or 10-position game, predictor and validation positions")
+    degree, weights, removed, product = geometry(len(y).bit_length() - 1)
     if weights @ np.square(y - weights @ y).sum(axis=1) <= 0:
         raise ValueError("Local R-squared is undefined for a constant game")
     deletion_coef = mobius(pred[::-1])
