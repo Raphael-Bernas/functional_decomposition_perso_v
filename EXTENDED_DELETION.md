@@ -2,7 +2,22 @@
 
 The original 48-passage Qwen3.5-2B comparison took 24 minutes on DEEL. The extension tests whether the evaluation cost, sparsity, and token-pair findings persist on fresh passages, with a second random design and with 9 or 10 editable positions. The three grids contain 256, 512 and 1,024 possible token-deletion patterns respectively. All 129 output coordinates stay fixed to the intact prompt's top 128 and OTHER. The original 8-position protocol and run directory remain available.
 
-## Launch from a Mac
+## Three-model paper table
+
+Use the current Qwen3.5-2B extension as the reference. From the Mac checkout, run each command in its own terminal, or detach the first session with Ctrl-b then d.
+
+```bash
+./start_matched_deletion.sh llama deel16 1
+./start_matched_deletion.sh gemma-base deel16 0
+```
+
+These commands start separate tmux sessions. Both wait for Qwen to finish before loading GPU weights. They use `meta-llama/Llama-3.2-1B-Instruct` and `google/gemma-4-E2B`. Each runs to the end of one shared passage list with no wall-time cutoff. The host and GPU arguments can be changed when the same results directory and environment are available there. Launching the same command again attaches or resumes. The earlier `start_extended_llama.sh` starts the separately timed study.
+
+The common list starts with all completed two-seed Qwen passages. The time limit of the original Qwen job thus determines the starting sample size. Before looking at model outcomes, the program checks the entire deletion grid under all three pinned tokenizers. It requires the same text after every deletion and the same pattern of duplicate physical inputs. The design file lists every tokenizer exclusion and its reason. Model-specific token IDs, top-128 tokens and native beginning-of-sequence handling are expected. Every method sees the same prompt format, delete-and-close-the-gap rule, retention weight (.80), budget fractions, anchor mask draws, validation mask draws and seed pair as in Qwen. CUDA precision, requested batch size and the recorded software versions come from Qwen's saved protocol. The shared inference code records any numerical or memory-driven batch fallback for each model.
+
+The last run writes the joint paper tables under `runs/deletion-matched-v1/report/` in the external results directory. `paper_by_budget.csv` averages the two seeds within each passage, then summarizes the same scored passages for every model and method. `paper_by_dimension_and_span.csv` separates 8, 9 and 10 positions and whole spans from windows. `counts.json` and `passage_coverage.csv` show the denominators and exclusions. These tables describe the tokenizer-compatible subset of the Qwen reference. To rebuild them in the matched checkout, run `.venv/bin/python matched_deletion_table.py --work-dir "$HOME/VSC/token_decomposition_study_results"`.
+
+## Timed extensions from a Mac
 
 From this checkout, using the same SSH host alias and authenticated account as the original run:
 
