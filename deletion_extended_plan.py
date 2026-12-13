@@ -1,4 +1,4 @@
-"""Outcome-blind timing policy for the 6–8 hour Qwen deletion extension."""
+"""Outcome-blind timing policy for the 6–8 hour deletion extension."""
 import json
 import math
 import statistics
@@ -14,15 +14,15 @@ REPORT_RESERVE_SECONDS = 10 * 60
 DIMENSIONS = (8, 9, 10)
 
 
-def prior_seconds(short_root):
-    """Return one-seed wall seconds per passage from a completed, identified short Qwen run.
+def prior_seconds(short_root, model_key='qwen2b'):
+    """Return one-seed wall seconds per passage from a completed, identified short run of the same model.
 
     The figure includes setup, inference, fitting and the ProxySHAP supplement. It
     initializes the first forecast only. A partial or absent old run is never a
     source of a misleading zero-cost measurement.
     """
     root = Path(short_root)
-    spec = get_model('qwen2b')
+    spec = get_model(model_key)
     try:
         counts = json.loads((root / 'report/counts.json').read_text())
         clock = json.loads((root / 'clock.json').read_text())
@@ -40,7 +40,7 @@ def prior_seconds(short_root):
     return None
 
 
-def _forecast(d, observations, prior8):
+def _forecast(d, observations, prior8, model_key):
     if d not in DIMENSIONS:
         raise ValueError(f'No frozen timing policy for dimension {d}')
     times = {key: values for key, values in observations.items() if values}
@@ -68,7 +68,9 @@ def _forecast(d, observations, prior8):
     # The short run fits one estimator seed; the extension fits two and collects
     # a single truth grid. Doubling the entire cost is an initial allowance.
     expected = (max(1., 2 * prior8) if prior8 is not None else 120.) * 4**(d-8)
-    return expected, expected * 2, 'previous_qwen_run' if prior8 is not None else 'unmeasured_startup_prior'
+    prior_name = 'qwen' if model_key == 'qwen2b' else model_key
+    source = f'previous_{prior_name}_run' if prior8 is not None else 'unmeasured_startup_prior'
+    return expected, expected * 2, source
 
 
 class RunWindow:
@@ -79,11 +81,12 @@ class RunWindow:
     passage in a frozen sequence. A unit spans collection and all requested fits.
     """
 
-    def __init__(self, hard_end):
+    def __init__(self, hard_end, model_key='qwen2b'):
         self.hard_end = hard_end
+        self.model_key = model_key
 
     def decision(self, d, durations_by_d, prior8=None, *, now=None):
-        expected, guarded, source = _forecast(d, durations_by_d, prior8)
+        expected, guarded, source = _forecast(d, durations_by_d, prior8, self.model_key)
         remaining = max(0., self.hard_end - (time.monotonic() if now is None else now))
         elapsed = max(0., HARD_SECONDS - remaining)
         target_remaining = max(0., TARGET_SECONDS - elapsed)

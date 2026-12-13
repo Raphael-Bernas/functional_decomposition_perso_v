@@ -1,4 +1,4 @@
-"""Duration-scaled token deletion study for the pinned Qwen3.5-2B model."""
+"""Duration-scaled token deletion study for the pinned Qwen3.5-2B and Llama-3.2-1B-Instruct checkpoints."""
 import argparse
 from collections import defaultdict
 import fcntl
@@ -16,12 +16,12 @@ from models import get_model
 from paper_run import bounded, child_watchdog
 
 
-MODEL = 'qwen2b'
+MODELS = ('qwen2b', 'llama')
 SEEDS = (0, 1)
 
 
-def run_folder(work):
-    return work / 'runs/deletion-extended-v1' / MODEL
+def run_folder(work, model_key='qwen2b'):
+    return work / 'runs/deletion-extended-v1' / model_key
 
 
 def read(path):
@@ -34,7 +34,7 @@ def progress(root, stage, **fields):
     print(json.dumps(entry), flush=True)
 
 
-def worker(work, root, batch, hard_end):
+def worker(work, root, batch, hard_end, model_key='qwen2b'):
     from assets import checkpoint_info, checkpoint_path
     from deletion_core.games import collect
     from deletion_extended_fit import fit_extended_case
@@ -46,13 +46,17 @@ def worker(work, root, batch, hard_end):
 
     if version('shapiq') != '1.4.1' or warm_proxy() != '1.9.0':
         raise ValueError('Run ./setup_deletion.sh to install the two publication estimator environments.')
-    spec = get_model(MODEL)
-    progress(root, 'loading Qwen on CUDA')
-    path = checkpoint_path(work, MODEL, download=True)
-    loaded, revision = checkpoint_info(path, MODEL)
+    spec = get_model(model_key)
+    progress(root, 'loading model on CUDA', model=spec.hub_id)
+    path = checkpoint_path(work, model_key, download=True)
+    loaded, revision = checkpoint_info(path, model_key)
     model = NextTokenModel(path, device='cuda', dtype='auto', spec=loaded)
     progress(root, 'preparing the outcome-blind passage queue')
-    manifest = frozen_queue(work, root, model.tokenizer)
+    if model_key == 'llama':
+        from deletion_extended_panel import frozen_llama_queue
+        manifest = frozen_llama_queue(work, root, model.tokenizer)
+    else:
+        manifest = frozen_queue(work, root, model.tokenizer)
     cases = manifest['cases']
     remember(root/'protocol.json', dict(model=spec.manifest(), queue_sha256=manifest['sha256'],
              dimensions=DIMENSIONS, seeds=SEEDS, retain_probability=.8, local_gold='all masks',
@@ -60,8 +64,8 @@ def worker(work, root, batch, hard_end):
              package_versions={p:version(p) for p in ('torch','transformers','numpy','shapiq','scipy')},
              code_version=1, hours=dict(minimum_goal=6,target=7,hard=8)))
     remember(root/'execution.json', dict(revision=revision, device=model.device, dtype=str(model.dtype)))
-    prior = prior_seconds(work/'runs/deletion-tradeoff-v1'/MODEL)
-    window = RunWindow(hard_end)
+    prior = prior_seconds(work/'runs/deletion-tradeoff-v1'/model_key, model_key)
+    window = RunWindow(hard_end, model_key)
     durations = defaultdict(list)
     completed = 0
     stop = 'frozen_queue_exhausted'
@@ -122,6 +126,7 @@ def worker(work, root, batch, hard_end):
 
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--model', choices=MODELS, default='qwen2b')
     p.add_argument('--work-dir', type=Path, default=WORK)
     p.add_argument('--batch-size',type=int,default=16)
     group = p.add_mutually_exclusive_group()
@@ -130,7 +135,7 @@ def main(argv=None):
     group.add_argument('--worker',action='store_true',help=argparse.SUPPRESS)
     a = p.parse_args(argv)
     work = a.work_dir.expanduser().resolve()
-    root = run_folder(work)
+    root = run_folder(work, a.model)
     if work.is_relative_to(ROOT) or a.batch_size < 1:
         p.error('Choose an external results directory and a positive batch size.')
     if a.status:
@@ -145,7 +150,7 @@ def main(argv=None):
     if a.worker:
         hard_end = child_watchdog()
         try:
-            worker(work,root,a.batch_size,hard_end)
+            worker(work,root,a.batch_size,hard_end,a.model)
         except Exception as error:
             progress(root,'failed',error=f'{type(error).__name__}: {error}')
             raise
@@ -159,12 +164,12 @@ def main(argv=None):
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            p.error('Another extended Qwen worker is active. Use --status.')
+            p.error(f'Another extended {a.model} worker is active. Use --status.')
         clock = root/'clock.json'
         if clock.exists() and read(clock)['status']=='complete' and (root/'progress.json').is_file() and read(root/'progress.json')['stage']=='complete':
             print('This extended study already completed.',root)
             return 0
-        cmd = [sys.executable,'-u',str(Path(__file__).resolve()),'--worker','--work-dir',str(work),'--batch-size',str(a.batch_size)]
+        cmd = [sys.executable,'-u',str(Path(__file__).resolve()),'--worker','--model',a.model,'--work-dir',str(work),'--batch-size',str(a.batch_size)]
         return bounded(cmd,clock,HARD_SECONDS,lock)
 
 

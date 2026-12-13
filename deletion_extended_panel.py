@@ -130,3 +130,81 @@ def frozen_queue(work, out, tokenizer):
                     composition=dict(Counter(f"{r['d']}/{r['span_kind']}" for r in cases)), cases=cases)
     save(path, manifest)
     return manifest
+
+
+def _llama_matches(reference, tokenizer):
+    """Retokenize the same text span, keeping only matches at the same editable dimension."""
+    eligible = {d: deque() for d in DIMENSIONS}
+    skipped = Counter()
+    for start in range(0, len(reference['cases']), 192):
+        block = reference['cases'][start:start + 192]
+        enc = tokenizer([c['text'] for c in block], return_offsets_mapping=True,
+                        add_special_tokens=False, verbose=False)
+        for i, (case, offsets) in enumerate(zip(block, enc['offset_mapping'], strict=True)):
+            span = case['mutable_span']
+            positions = _positions(offsets, span)
+            if len(positions) != case['d']:
+                skipped['different_token_count'] += 1
+                continue
+            if len(offsets) > MAX_LENGTH:
+                skipped['prompt_length'] += 1
+                continue
+            left, right = span
+            text = case['text']
+            if (text[offsets[positions[0]][0]:left].strip()
+                    or text[right:offsets[positions[-1]][1]].strip()):
+                skipped['token_crosses_text_boundary'] += 1
+                continue
+            try:
+                labels = choice_token_ids(tokenizer, formatted_case(case))
+            except ValueError:
+                skipped['answer_label_encoding'] += 1
+                continue
+            eligible[case['d']].append(dict(case, positions=list(positions), L=len(offsets),
+                native_span_tokens=len(_positions(offsets, case['original_span'])), choice_ids=list(labels),
+                qwen_queue_index=start+i))
+    if not all(eligible.values()):
+        raise ValueError('The Llama tokenizer yielded an empty length stratum on the shared passages.')
+    cases = []
+    while any(eligible.values()):
+        for d in DIMENSIONS:
+            if eligible[d]:
+                cases.append(eligible[d].popleft())
+    return cases, dict(skipped)
+
+
+def frozen_llama_queue(work, out, tokenizer):
+    from models import get_model
+    path = out/'queue.json'
+    if path.exists():
+        manifest = json.loads(path.read_bytes())
+        if (identity(manifest['cases']) != manifest['sha256']
+                or manifest.get('tokenizer_revision') != get_model('llama').revision):
+            raise ValueError('Existing Llama passage queue differs from its manifest.')
+        return manifest
+
+    qwen_folder = work/'runs/deletion-extended-v1/qwen2b'
+    if (qwen_folder/'queue.json').is_file():
+        reference = json.loads((qwen_folder/'queue.json').read_bytes())
+        if identity(reference['cases']) != reference['sha256']:
+            raise ValueError('Qwen reference queue failed its checksum.')
+    else:
+        # Llama can launch before Qwen: prepare the same reference using only its tokenizer.
+        from assets import CHECKPOINT_METADATA, checkpoint_path
+        from huggingface_hub import snapshot_download
+        from transformers import AutoTokenizer
+        try:
+            tokenizer_path = checkpoint_path(work, 'qwen2b')
+        except FileNotFoundError:
+            spec = get_model('qwen2b')
+            tokenizer_path = snapshot_download(spec.hub_id, revision=spec.revision,
+                                               allow_patterns=list(CHECKPOINT_METADATA))
+        qwen = AutoTokenizer.from_pretrained(tokenizer_path, local_files_only=True, use_fast=True)
+        reference = frozen_queue(work, out/'qwen-reference', qwen)
+    cases, skipped = _llama_matches(reference, tokenizer)
+    manifest = dict(version=1, seed=SEED, sha256=identity(cases), cases=cases,
+                    tokenizer_revision=get_model('llama').revision, reference_sha256=reference['sha256'],
+                    prior_panel_sha256=reference.get('prior_panel_sha256'), reference_count=len(reference['cases']),
+                    skipped=skipped, composition=dict(Counter(f"{r['d']}/{r['span_kind']}" for r in cases)))
+    save(path, manifest)
+    return manifest

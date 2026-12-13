@@ -1,4 +1,4 @@
-# Extended Qwen deletion study
+# Extended Qwen and Llama deletion studies
 
 The original 48-passage Qwen3.5-2B comparison took 24 minutes on DEEL. The extension tests whether the evaluation cost, sparsity, and token-pair findings persist on fresh passages, with a second random design and with 9 or 10 editable positions. The three grids contain 256, 512 and 1,024 possible token-deletion patterns respectively. All 129 output coordinates stay fixed to the intact prompt's top 128 and OTHER. The original 8-position protocol and run directory remain available.
 
@@ -10,7 +10,15 @@ From this checkout, using the same SSH host alias and authenticated account as t
 ./start_extended_qwen.sh deel16 0
 ```
 
-This starts or reattaches to `qwen-deletion-7h` in tmux, fetches the published branch, checks out the **local commit's exact SHA in a separate remote worktree**, and reuses the remote environments. It writes the extended results to the sibling results directory under `runs/deletion-extended-v1/qwen2b`. The second argument is the physical GPU index on the specified host. Use Ctrl-b followed by d to detach.
+For the seven-hour Llama-3.2-1B-Instruct extension, use the following command on the Mac.
+
+```bash
+./start_extended_llama.sh deel16 1
+```
+
+Its tmux session is `llama-deletion-7h`. It saves results under `runs/deletion-extended-v1/llama`. Llama uses the same text and editable span from the frozen Qwen queue wherever its own tokenizer yields the same number of editable tokens. The queue records the original Qwen index and digest, along with counts of omitted passages. Cross-model comparisons should pair completed passage IDs, dimension and span type. Different device speeds can give different numbers of completed passages.
+
+The Qwen launcher starts or reattaches to `qwen-deletion-7h` in tmux, fetches the published branch, checks out the **local commit's exact SHA in a separate remote worktree**, and reuses the remote environments. It writes the extended results to the sibling results directory under `runs/deletion-extended-v1/qwen2b`. The second argument is the physical GPU index on the specified host. Use Ctrl-b followed by d to detach.
 
 ```bash
 ssh -t deel16 'tmux attach -t qwen-deletion-7h'
