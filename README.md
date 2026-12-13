@@ -10,6 +10,8 @@ The Qwen token study tests whether discovered word-group interactions transfer t
 
 The [paper run](PAPER_RUN.md) measures local reconstruction, inference evaluations and the sparsity of interactions on Qwen3.5-2B, Llama 3.2 1B Instruct and Gemma 4 E2B base.
 
+The eight-token deletion replication compares intact-centered and original InterQAt with KernelSHAP-IQ, SVARM-IQ, Faithful Shapley, signed Sobol–ANOVA and first-order ProxySHAP on up to 48 new passages shared across those three models. It produces separate reconstruction and resource tables. [Deletion study and launch commands](DELETION_STUDY.md)
+
 ## Set up on the remote machine
 
 Use Python 3.11 or newer on Linux or macOS. On a CUDA host, install a PyTorch build compatible with the host's NVIDIA driver before installing the remaining dependencies. Use the checkout of this project as the working directory. [PyTorch installation selector](https://pytorch.org/get-started/locally/)
