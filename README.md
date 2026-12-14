@@ -14,6 +14,8 @@ The eight-token deletion replication compares intact-centered and original Inter
 
 The extended Qwen study tests 8, 9 and 10 editable positions on fresh passages with two randomized designs. It sizes the workload on the assigned GPU to target seven active hours and saves each completed grid and fit. [Extended study and Mac launch command](EXTENDED_DELETION.md)
 
+The [three-model deletion replication](REPLICATION.md) tests the local reconstruction and sparsity findings on fresh passages, with a single 48-hour allowance shared by all three models.
+
 ## Set up on the remote machine
 
 Use Python 3.11 or newer on Linux or macOS. On a CUDA host, install a PyTorch build compatible with the host's NVIDIA driver before installing the remaining dependencies. Use the checkout of this project as the working directory. [PyTorch installation selector](https://pytorch.org/get-started/locally/)
