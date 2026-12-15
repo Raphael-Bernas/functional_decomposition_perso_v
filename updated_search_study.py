@@ -5,6 +5,7 @@ import csv
 import fcntl
 import json
 import os
+import socket
 from pathlib import Path
 import time
 
@@ -184,55 +185,205 @@ def replay_case(task):
 
 def jobs(cohorts, root, protocol_sha):
     for name, panel in cohorts.items():
-        for case in panel.cases:
+        availability = {r['case']:r for r in panel.coverage}
+        for case in panel.frozen_cases or panel.cases:
+            row = availability[case['id']]
             for model in MODELS:
+                if row[model] != 'scored' or row['qwen2b'] not in ('scored', 'undefined', 'excluded'):
+                    continue
                 brief = {key:case[key] for key in ('id','d','task','span_kind','passage_id','gold')}
                 brief['model_geometry'] = case['geometry'][model]
                 yield (name,model,brief,panel.model_roots[model],panel.model_roots['qwen2b'],root,
                        protocol_sha,panel.panel_sha256)
 
 
-def progress_path(root):
-    return root/'progress.json'
+def study_plan(root):
+    """The scientific fit is independent of which sealed passages currently exist."""
+    files = ('updated_search_fit.py', 'updated_search_engine.py')
+    hashes = {name:digest(Path(__file__).with_name(name)) for name in files}
+    settings = dict(methods=list(NEW_METHODS), models=list(MODELS), seeds=list(SEEDS))
+    path = root/'plan.json'
+    if path.exists():
+        old = read(path)
+        if old.get('schema') == 1:
+            # ef1b308 hashed the scheduler too. Its fit, pricing and shard format are unchanged.
+            if (any(old.get(k) != v for k,v in settings.items()) or
+                old['code_sha256'] != hashes | {'updated_search_study.py':
+                    'bffca6d58b6ea34a84b45a616d8c94baeb73c8a5907b3932f5503e536005bf9d'}):
+                raise ValueError(f'{path}: cannot reuse this legacy scientific protocol')
+            return old
+    plan = dict(schema=2, **settings, code_sha256=hashes)
+    remember(path, plan)
+    return plan
 
 
-def run(root, cohorts, protocol, workers):
+def check_sources(root, plan, cohorts):
+    path = root/'source_panels.json'
+    before = read(path) if path.is_file() else {}
+    saved = dict(before)
+    for name,panel in cohorts.items():
+        fixed = panel.source_identity
+        if plan['schema'] == 1:
+            old = plan['cohorts'][name]
+            if (old['panel_sha256'] != panel.panel_sha256 or
+                    any(old['provenance'].get(k) != v for k,v in fixed.items()) or
+                    list(old['scored_cases']) != [c['id'] for c in panel.cases]):
+                raise ValueError(f'{name}: source disagrees with the frozen legacy replay')
+        if saved.setdefault(name, fixed) != fixed:
+            raise ValueError(f'{name}: frozen source identity changed during replay')
+    if saved != before:
+        save(path, saved)
+
+
+def fit_available(schedule, workers, on_done):
     from threadpoolctl import threadpool_limits
 
-    total = sum(len(c.cases) for c in cohorts.values())*len(MODELS)*len(SEEDS)
-    started = time.monotonic()
-    completed = reused = 0
-    def update(status, **extra):
-        save(progress_path(root), dict(status=status, planned_seeds=total, verified_seeds=completed,
-             reused_seeds=reused, pid=os.getpid(), updated=time.time(),
-             this_invocation_seconds=time.monotonic()-started, **extra))
-    schedule = iter(jobs(cohorts, root, protocol))
-    pending = {}
-    update('running')
-    try:
-        # Seed files commit atomically. Keep at most one case per worker in flight on failure.
-        with ProcessPoolExecutor(max_workers=workers, initializer=threadpool_limits, initargs=(1,)) as pool:
-            def submit():
-                task = next(schedule, None)
-                if task:
-                    pending[pool.submit(replay_case,task)] = (task[0],task[1],task[2]['id'])
-            for _ in range(workers):
+    schedule = iter(schedule)
+    with ProcessPoolExecutor(max_workers=workers, initializer=threadpool_limits, initargs=(1,)) as pool:
+        pending = {}
+        def submit():
+            task = next(schedule, None)
+            if task:
+                pending[pool.submit(replay_case,task)] = (task[0],task[1],task[2]['id'])
+        for _ in range(workers):
+            submit()
+        while pending:
+            done, _ = wait(pending, return_when=FIRST_COMPLETED)
+            for future in done:
+                key = pending.pop(future)
+                try:
+                    reused = future.result()
+                except Exception as exc:
+                    raise RuntimeError(f'{key}: {exc}') from exc
+                on_done(key,reused)
                 submit()
-            while pending:
-                done, _ = wait(pending, return_when=FIRST_COMPLETED)
-                for future in done:
-                    descriptor = pending.pop(future)
-                    try:
-                        reused += future.result()
-                    except Exception as exc:
-                        raise RuntimeError(f'{descriptor}: {exc}') from exc
-                    completed += len(SEEDS)
-                    update('running', last_completed=list(descriptor))
-                    submit()
-        update('reporting')
+
+
+def producer_clock(work):
+    folder = work/'runs/deletion-replication-v1'
+    clock_file = folder/'clock.json'
+    clock = read(clock_file) if clock_file.is_file() else {}
+    state_file = folder/'progress.json'
+    state = read(state_file) if state_file.is_file() else {}
+    return dict(status=clock.get('status','absent'), active=clock.get('active',False),
+                heartbeat=clock.get('updated'), stage=state.get('stage'), updated=state.get('updated'),
+                host=state.get('host'), pid=clock.get('pid'))
+
+
+def snapshot(work, scope, clock):
+    from updated_search_cohorts import discover
+
+    names = ('original','replication') if scope == 'both' else (scope,)
+    folder = work/'runs/deletion-replication-v1'
+    # The first snapshot can precede the creation of the producer's frozen panel
+    # and model queues. The original source is already usable independently.
+    if 'replication' in names and (clock['active'] or clock['status'] == 'absent'):
+        required = ['progress.json', 'workload.json', 'design/panel.json',
+                    *(f'{m}/{p}.json' for m in MODELS for p in ('queue','protocol'))]
+        if not all((folder/p).is_file() for p in required):
+            names = tuple(n for n in names if n != 'replication')
+    return discover(work,names,live=True) if names else {}
+
+
+def progress_path(root, scope='both'):
+    return root/('progress.json' if scope == 'both' else f'progress-{scope}.json')
+
+
+def follow(root, work, args):
+    started = time.monotonic()
+    verified = set()
+    reused = 0
+    scope = args.cohort
+    progress = dict(scope=scope, pid=os.getpid(), host=socket.gethostname())
+    output = root/('report' if scope == 'both' else f'report-{scope}')
+    def update(status, *, announce=True, **extra):
+        state = dict(progress, status=status, updated=time.time(),
+                     this_invocation_seconds=time.monotonic()-started,
+                     verified_seeds=2*len(verified), reused_seeds=reused)
+        state.update(extra)
+        save(progress_path(root,scope),state)
+        if announce and 'last_completed' not in extra:
+            print(f"{status}: {state.get('verified_seeds')}/{state.get('planned_seeds','?')} "
+                  f"available seeds; source {state.get('producer',{}).get('status','unknown')}", flush=True)
+
+    def done(key, reused_seeds):
+        nonlocal reused
+        verified.add(key)
+        reused += reused_seeds
+        update('running',last_completed=list(key))
+
+    reported = None
+    last_reported = 0.
+    def clock_now():
+        if scope == 'original':
+            return dict(status='outside_scope', active=False, heartbeat=None, updated=None)
+        return producer_clock(work)
+
+    try:
+        update('checking_sources')
         from updated_search_report import build_report
-        build_report(root, cohorts)
-        update('complete')
+
+        plan = study_plan(root)
+        protocol = identity(plan)
+        while True:
+            clock = clock_now()
+            cohorts = snapshot(work,scope,clock)
+            check_sources(root,plan,cohorts)
+            tasks = list(jobs(cohorts,root,protocol))
+            by_key = {(t[0],t[1],t[2]['id']):t for t in tasks}
+            if len(by_key) != len(tasks) or not verified <= by_key.keys():
+                raise ValueError('A previously sealed source disappeared, or the source contains duplicate jobs.')
+            progress.update(planned_seeds=len(tasks)*2, producer=clock,
+                            source_joint_passages={k:len(v.cases) for k,v in cohorts.items()})
+            pending = [task for key,task in by_key.items() if key not in verified]
+            if pending and not args.report:
+                update('running')
+                fit_available(pending,args.workers,done)
+            fresh = cohorts.get('replication')
+            terminal = bool(fresh and fresh.provenance['source_terminal'])
+            # Read the heartbeat again: a large fit wave can take much longer than a watchdog tick.
+            latest = clock_now()
+            marker = (clock['status'], clock['updated'])
+            changed = (latest['status'], latest['updated']) != marker
+            progress['producer'] = latest
+            stale = (latest['active'] and latest['heartbeat'] is not None
+                     and time.time()-latest['heartbeat'] > 600)
+            if scope == 'original' or terminal or args.snapshot or args.report:
+                result = 'complete' if scope == 'both' and terminal else 'caught_up'
+            elif changed:
+                result = None  # consume receipts committed during this wave before deciding to exit
+            elif not latest['active'] or stale:
+                result = 'source_stalled' if stale else 'source_unavailable'
+            else:
+                result = None
+            coverage = {label:identity(panel.coverage) for label,panel in cohorts.items()}
+            due = (reported is None or coverage != reported and
+                   (result is not None or time.monotonic()-last_reported >= 600))
+            if cohorts and (due or terminal):
+                update('reporting')
+                build_report(root, cohorts, output=output)
+                last_reported, reported = time.monotonic(), coverage
+            if result:
+                extra = {}
+                if args.report and cohorts:
+                    counts = read(output/'counts.json')
+                    sealed = sum(sum(c['completed_seeds_by_model'].values()) for c in counts.values())
+                    extra.update(verified_seeds=sealed)
+                    if result == 'complete' and (sealed != len(tasks)*2 or
+                            any(counts[k]['updated_all_three'] != len(c.cases) for k,c in cohorts.items())):
+                        result = 'partial_report'
+                update(result, **extra)
+                return
+            # A change in stage or receipt-producing work since the snapshot can be
+            # consumed immediately. Between updates the coordinator sleeps without fit workers.
+            update('waiting_for_replication')
+            while (latest['status'],latest['updated']) == marker:
+                time.sleep(args.poll_seconds)
+                latest = clock_now()
+                if latest['active'] and latest['heartbeat'] and time.time()-latest['heartbeat'] > 600:
+                    break
+                progress['producer'] = latest
+                update('waiting_for_replication', announce=False)
     except BaseException as exc:
         update('interrupted' if isinstance(exc, KeyboardInterrupt) else 'failed', error=str(exc))
         raise
@@ -242,41 +393,29 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--work-dir', type=Path, default=WORK, help='Root of the historical results store')
     parser.add_argument('--workers', type=int, default=2, help='Parallel passage/model CPU workers')
+    parser.add_argument('--cohort', choices=('both','original','replication'), default='both')
+    parser.add_argument('--snapshot', action='store_true', help='Fit the source receipts available now, then exit')
+    parser.add_argument('--poll-seconds', type=int, default=120, help='Idle interval while following the producer')
     actions = parser.add_mutually_exclusive_group()
     actions.add_argument('--status', action='store_true')
     actions.add_argument('--report', action='store_true', help='Regenerate tables from sealed seeds')
     args = parser.parse_args(argv)
-    if args.workers < 1:
-        parser.error('--workers must be at least one')
+    if args.workers < 1 or args.poll_seconds < 1:
+        parser.error('Use at least one worker and a positive polling interval')
     work = args.work_dir.expanduser().resolve()
     root = work/'runs'/RUN
     if args.status:
         print(root)
-        state = progress_path(root)
+        state = progress_path(root,args.cohort)
         print(json.dumps(read(state), indent=2) if state.exists() else 'No progress recorded.')
         return 0
-    from updated_search_cohorts import discover
-
     root.mkdir(parents=True, exist_ok=True)
     with (root/'.run.lock').open('a') as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             parser.error('Another updated-search process is active. Use --status.')
-        cohorts = discover(work)
-        module_root = Path(__file__).parent
-        files = [p for p in module_root.glob('updated_search_*.py') if p.stem not in
-                 ('updated_search_report','updated_search_cohorts')]
-        plan = dict(schema=1, methods=list(NEW_METHODS), models=list(MODELS), seeds=list(SEEDS),
-                    code_sha256={p.name:digest(p) for p in sorted(files)},
-                    cohorts={k:dict(panel_sha256=c.panel_sha256, planned_count=c.planned_count,
-                                    provenance=c.provenance, scored_cases=[r['id'] for r in c.cases]) for k,c in cohorts.items()})
-        remember(root/'plan.json', plan)
-        if args.report:
-            from updated_search_report import build_report
-            build_report(root, cohorts)
-        else:
-            run(root, cohorts, identity(plan), args.workers)
+        follow(root,work,args)
     return 0
 
 

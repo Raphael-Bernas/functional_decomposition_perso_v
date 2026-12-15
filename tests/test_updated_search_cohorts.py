@@ -164,3 +164,98 @@ def test_deadline_accepts_finalized_coverage_but_rejects_later_receipts(sources)
             model='llama',seed_statuses=['ok','ok'])
     with pytest.raises(ValueError,match='coverage is stale'):
         cohorts.discover(sources,('replication',))
+
+
+def test_live_discovers_each_models_new_receipts_without_an_interim_report(sources):
+    new = sources/'runs/deletion-replication-v1'
+    save(new/'clock.json',dict(active=True,status='running'))
+    save(new/'progress.json',dict(stage='working'))
+    for name in ('counts.json','coverage.csv'):
+        (new/'report'/name).unlink()
+    snapshot = cohorts.discover(sources,live=True)
+    fresh = snapshot['replication']
+    assert snapshot['original'].provenance['source_terminal']
+    assert not fresh.provenance['source_terminal'] and fresh.provenance['coverage_source'] == 'receipts'
+    assert [r['id'] for r in fresh.frozen_cases] == ['fresh','flat','unfinished']
+    assert [r['id'] for r in fresh.cases] == ['fresh']
+    assert fresh.coverage[-1]['qwen2b'] == 'scored' and fresh.coverage[-1]['llama'] == 'pending'
+    cid = 'unfinished'
+    for m in ['llama','gemma-base']:
+        receipt(new/m,passage(cid),'scored',panel_sha256=fresh.panel_sha256,model=m,seed_statuses=['ok','ok'])
+    after = cohorts.discover(sources,('replication',),live=True)['replication']
+    assert after.source_identity == fresh.source_identity
+    assert after.provenance['coverage_sha256'] != fresh.provenance['coverage_sha256']
+    assert [r['id'] for r in after.cases] == ['fresh','unfinished']
+    # Preserve the measured games if the supervisor subsequently fails. They
+    # are usable in a snapshot but cannot establish full replication coverage.
+    save(new/'clock.json',dict(active=False,status='failed'))
+    failed = cohorts.discover(sources,('replication',),live=True)['replication']
+    assert failed.cases == after.cases and not failed.provenance['source_terminal']
+
+
+def test_live_final_verifies_published_table_and_keeps_stable_identity(sources):
+    new = sources/'runs/deletion-replication-v1'
+    final = cohorts.discover(sources,('replication',),live=True)['replication']
+    assert final.provenance['source_terminal'] and final.provenance['coverage_source'] == 'published'
+    save(new/'clock.json',dict(active=True,status='running'))
+    same = cohorts.discover(sources,('replication',),live=True)['replication']
+    assert same.source_identity == final.source_identity and same.coverage == final.coverage
+    save(new/'clock.json',dict(active=False,status='complete'))
+    path = new/'report/counts.json'
+    counts = json.loads(path.read_text())
+    save(path,dict(counts,fully_scored_three_models=2))
+    with pytest.raises(ValueError,match='reported baseline'):
+        cohorts.discover(sources,('replication',),live=True)
+
+
+def test_live_time_limit_counts_newly_committed_games(sources):
+    new = sources/'runs/deletion-replication-v1'
+    save(new/'clock.json',dict(active=False,status='time_limit'))
+    save(new/'progress.json',dict(stage='working'))
+    pid = json.loads((new/'design/panel.json').read_text())['sha256']
+    for m in ['llama','gemma-base']:
+        receipt(new/m,passage('unfinished'),'scored',panel_sha256=pid,model=m,seed_statuses=['ok','ok'])
+    fresh = cohorts.discover(sources,('replication',),live=True)['replication']
+    assert fresh.provenance['stop'] == 'time_limit' and fresh.provenance['source_terminal']
+    assert fresh.provenance['coverage_source'] == 'receipts' and len(fresh.cases) == 2
+
+
+def test_live_accepts_model_not_yet_loaded_when_no_committed_games(sources):
+    new = sources/'runs/deletion-replication-v1'
+    save(new/'clock.json',dict(active=True,status='running'))
+    for p in (new/'gemma-base'/'cases').glob('*/done.json'):
+        p.unlink()
+    ex = new/'gemma-base/execution.json'
+    ex.unlink()
+    fresh = cohorts.discover(sources,('replication',),live=True)['replication']
+    assert not fresh.cases and fresh.provenance['jointly_scored'] == 0
+    assert set(r['gemma-base'] for r in fresh.coverage) == {'partial'}
+    assert sum(r['qwen2b'] == 'scored' for r in fresh.coverage) == 3
+    (new/'qwen2b/execution.json').unlink()
+    with pytest.raises(ValueError,match='execution.json'):
+        cohorts.discover(sources,('replication',),live=True)
+
+
+def test_new_receipt_after_scan_is_picked_up_on_next_pass(sources,monkeypatch):
+    new = sources/'runs/deletion-replication-v1'
+    save(new/'clock.json',dict(active=True,status='running'))
+    scan = cohorts._live_coverage
+    def race(root,cases):
+        cov, records = scan(root,cases)
+        pid = json.loads((root/'design/panel.json').read_text())['sha256']
+        receipt(root/'llama',passage('unfinished'),'scored',panel_sha256=pid,model='llama',seed_statuses=['ok','ok'])
+        return cov,records
+    monkeypatch.setattr(cohorts,'_live_coverage',race)
+    before = cohorts.discover(sources,('replication',),live=True)['replication']
+    assert before.coverage[-1]['llama'] == 'pending'
+    monkeypatch.setattr(cohorts,'_live_coverage',scan)
+    after = cohorts.discover(sources,('replication',),live=True)['replication']
+    assert after.coverage[-1]['llama'] == 'scored' and before.source_identity == after.source_identity
+
+
+def test_live_checks_source_grid_for_unpaired_scored_model(sources):
+    new = sources/'runs/deletion-replication-v1'
+    save(new/'clock.json',dict(active=True,status='running'))
+    (new/'qwen2b/cases/unfinished/deletion/truth.npz').unlink()
+    with pytest.raises(ValueError,match='missing deletion grid'):
+        cohorts.discover(sources,('replication',),live=True)

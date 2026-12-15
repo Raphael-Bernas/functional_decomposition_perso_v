@@ -16,7 +16,8 @@ def test_cpu_launch_from_mac_uses_the_local_tested_revision(tmp_path):
     executable(bin_dir/'ssh', '#!/usr/bin/env python3\nimport sys,json\nprint(json.dumps(sys.argv[1:]))\n')
     env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}")
     flag, host, block = json.loads(subprocess.check_output([ROOT/'start_updated_search.sh','deel14'],env=env))
-    argv = shlex.split(block)
+    launch, after = block.split('\ntmux_status=$?\n',1)
+    argv = shlex.split(launch)
     assert [flag,host] == ['-t','deel14']
     assert argv[:7] == ['tmux','new-session','-A','-s','deletion-updated-search','bash','-c']
     rev = subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip()
@@ -29,6 +30,9 @@ def test_cpu_launch_from_mac_uses_the_local_tested_revision(tmp_path):
     env.update(HOME=str(tmp_path/'home'),REV=rev,RECORD=str(record))
     subprocess.run(argv[5:], env=env, check=True)
     assert record.read_text().split() == ['-u','updated_search_study.py','--work-dir',str(base.parent/'token_decomposition_study_results'),'--workers','2']
+    executable(bin_dir/'tmux','#!/bin/sh\nexit 1\n')
+    post = subprocess.run(['bash','-c','tmux_status=0\n'+after],env=env,capture_output=True,text=True,check=True)
+    assert 'Starting updated search' in post.stdout
 
 
 def test_download_keeps_final_report_and_design_skips_grids_and_preserves_previous_on_failure(tmp_path):
@@ -85,3 +89,26 @@ def test_deadline_download_detects_a_stale_table_and_updated_download_accepts_co
     subprocess.run([exe,'deel14','updated',dest],env=env,capture_output=True,check=True)
     with tarfile.open(dest/'deletion-updated-search-v1-results.tar.gz') as f:
         assert {'report/paper.csv','plan.json','progress.json'} <= set(f.getnames())
+
+
+def test_snapshot_download_while_active_has_own_name_and_includes_table_but_skips_staging(tmp_path):
+    exe = ROOT/'download_deletion_results.sh'
+    bin_dir = tmp_path/'bin'
+    executable(bin_dir/'ssh','#!/bin/sh\nshift\nexec "$@"\n')
+    env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}", HOME=str(tmp_path/'home'))
+    work = tmp_path/'home/VSC/token_decomposition_study_results/runs/deletion-updated-search-v1'
+    for name in ('report/.report.lock','report/replication/paper.csv','report/tmp123/partial.csv',
+                 'plan.json','source_panels.json','report/counts.json'):
+        path = work/name
+        path.parent.mkdir(parents=True,exist_ok=True)
+        path.write_text('{}')
+    (work/'progress.json').write_text('{"status":"waiting_for_replication"}')
+    dest = tmp_path/'downloads'
+    dest.mkdir()
+    final = dest/'deletion-updated-search-v1-results.tar.gz'
+    final.write_bytes(b'earlier final')
+    subprocess.run([exe,'deel13','updated-snapshot',dest],env=env,capture_output=True,check=True)
+    assert final.read_bytes() == b'earlier final'
+    with tarfile.open(dest/'deletion-updated-search-v1-snapshot.tar.gz') as f:
+        assert 'source_panels.json' in f.getnames() and 'report/replication/paper.csv' in f.getnames()
+        assert 'report/tmp123/partial.csv' not in f.getnames()

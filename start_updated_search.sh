@@ -20,6 +20,7 @@ out="$work/runs/deletion-updated-search-v1"
 mkdir -p "$out"
 (
 set -e
+printf '\nStarting updated search on %s, revision %s\n' "$(hostname)" "$revision"
 code="$base-updated-search-${revision:0:12}"
 (
   flock 9
@@ -33,6 +34,12 @@ exec "$base/.venv/bin/python" -u updated_search_study.py --work-dir "$work" --wo
 '''
 session = 'deletion-updated-search'
 print(shlex.join(['tmux','new-session','-A','-s',session,'bash','-c',bootstrap,session,*sys.argv[1:]]))
+print(r'''tmux_status=$?
+if ! tmux has-session -t '=deletion-updated-search' 2>/dev/null; then
+    log="$HOME/VSC/token_decomposition_study_results/runs/deletion-updated-search-v1/worker.log"
+    if [ -r "$log" ]; then tail -n 10 "$log"; fi
+fi
+exit "$tmux_status"''')
 PY
 )
 exec ssh -t "$host" "$command"

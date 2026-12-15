@@ -5,29 +5,38 @@ host=${1:-deel16}
 study=${2:-replication}
 repo=$(cd -- "$(dirname -- "$0")" && pwd)
 dest=${3:-"$repo/../token_decomposition_study_results/imports"}
-[[ $# -le 3 && "$host" != -* ]] || { echo "Usage: $0 [host] [replication|updated] [destination directory]" >&2; exit 2; }
+[[ $# -le 3 && "$host" != -* ]] || { echo "Usage: $0 [host] [replication|updated|replication-snapshot|updated-snapshot] [destination directory]" >&2; exit 2; }
+mode=final
 case "$study" in
+  replication-snapshot) family=deletion-replication-v1; mode=snapshot ;;
+  updated-snapshot) family=deletion-updated-search-v1; mode=snapshot ;;
   replication) family=deletion-replication-v1 ;;
   updated) family=deletion-updated-search-v1 ;;
-  *) echo "Choose replication or updated." >&2; exit 2 ;;
+  *) echo "Choose replication, updated or their -snapshot mode." >&2; exit 2 ;;
 esac
 mkdir -p "$dest"
 file="$dest/$family-results.tar.gz"
+[[ "$mode" != snapshot ]] || file="$dest/$family-snapshot.tar.gz"
 temp=$(mktemp "$dest/.$family.XXXXXXXX")
 trap 'rm -f -- "$temp"' EXIT
-ssh "$host" bash -s -- "$family" > "$temp" <<'REMOTE'
+ssh "$host" bash -s -- "$family" "$mode" > "$temp" <<'REMOTE'
 set -euo pipefail
 cd "$HOME/VSC/token_decomposition_study_results/runs/$1"
-python3 - "$1" <<'STATUS'
+study_mode=$2
+python3 - "$1" "$study_mode" <<'STATUS'
 import csv
 import json
 from pathlib import Path
 import sys
 def load(name):
     return json.loads(Path(name).read_text())
+if not Path('report/counts.json').is_file():
+    sys.exit("This study has not published a table yet. Check progress.json on DEEL.")
 counts = load('report/counts.json')
 state = load('progress.json')
-if sys.argv[1] == 'deletion-replication-v1':
+if sys.argv[2] == 'snapshot':
+    print("Downloading the latest published snapshot.", file=sys.stderr)
+elif sys.argv[1] == 'deletion-replication-v1':
     clock = load('clock.json')
     if clock.get('active') is not False or clock.get('status') not in ('complete', 'time_limit'):
         sys.exit(f"Replication clock is {clock.get('status')}, stage {state.get('stage')}. "
@@ -67,12 +76,42 @@ case "$1" in
     done ;;
   deletion-updated-search-v1)
     set -- progress.json report
-    for artifact in plan.json protocol.json; do
+    for artifact in plan.json source_panels.json protocol.json; do
       if [ -f "$artifact" ]; then set -- "$@" "$artifact"; fi
     done ;;
 esac
 test -s report/counts.json
-tar -cf - "$@" | gzip -c
+# Hold the writer's report lock while streaming a consistent set of published tables.
+python3 - "$@" <<'PACK'
+from contextlib import nullcontext
+import fcntl
+import io
+from pathlib import Path
+import sys
+import tarfile
+lock_path = Path('report/.report.lock')
+with (lock_path.open('rb') if lock_path.is_file() else nullcontext()) as lock:
+    if lock is not None:
+        fcntl.flock(lock, fcntl.LOCK_SH)
+    with tarfile.open(fileobj=sys.stdout.buffer, mode='w|gz') as archive:
+        for name in sys.argv[1:]:
+            path = Path(name)
+            if path.name == 'report':
+                # Writers publish files from temporary directories inside report/.
+                # Only archive the public files, including the two cohort subfolders.
+                folders = [path] + [path/c for c in ('original','replication') if (path/c).is_dir()]
+                for folder in folders:
+                    for member in sorted(folder.iterdir()):
+                        if member.is_file() and not member.name.startswith('.'):
+                            archive.add(member, arcname=str(member), recursive=False)
+            else:
+                # The producer atomically replaces these small JSON records.
+                with path.open('rb') as stream:
+                    buf = stream.read()
+                info = tarfile.TarInfo(name)
+                info.size = len(buf)
+                archive.addfile(info, io.BytesIO(buf))
+PACK
 REMOTE
 gzip -t "$temp"
 tar -xOzf "$temp" report/counts.json

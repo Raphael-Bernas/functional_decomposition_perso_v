@@ -10,22 +10,33 @@ From the Mac checkout of this repository, run
 ./download_deletion_results.sh deel14 replication
 ```
 
-Use a DEEL host with access to the results directory. The transfer includes the compressed report, frozen passage manifest, run status, and model metadata. By default it saves to the sibling directory `token_decomposition_study_results/imports/`. The helper checks the clock, tests the archive and prints the counts. A running study only produces an interim count. For a replication that stopped on its deadline with stale tables, run the earlier replication checkout's `replication_study.py --report` on DEEL and repeat the download. That rebuild reads saved fits.
-
-## Launch once for all three models
+The download checks the remote clock, verifies the compressed archive and prints the counts. It saves the report and scientific metadata in the sibling directory `token_decomposition_study_results/imports/`. For a running study, `./download_deletion_results.sh deel14 replication-snapshot` saves the latest published table to a separate file. The replication refreshes its table roughly every six hours at a block boundary. To see the current worker and counts from model completion records, run this from your local checkout:
 
 ```bash
-./start_updated_search.sh deel14
+ssh deel14 'python3 -' < replication_health.py
 ```
 
-This opens the remote tmux session `deletion-updated-search` and runs the Git revision of your local checkout using two CPU workers. Detach with **Ctrl-b**, then **d**. The second optional argument sets CPU workers. Each seed is saved independently. The same command reattaches or resumes after a stop. The historical GPU jobs and their output grids are read-only inputs.
+The check reads the shared results directory, samples the heartbeat twice and looks up the recorded process on the worker host. A time-limited run can stop between table updates. The previous replication checkout's `replication_study.py --report` rebuilds its final report from saved fits.
+
+## Launch while the replication runs
+
+From the Mac checkout, run
 
 ```bash
-ssh deel14 'cat ~/VSC/token_decomposition_study_results/runs/deletion-updated-search-v1/progress.json'
-./download_deletion_results.sh deel14 updated
+./start_updated_search.sh deel13
 ```
 
-Run the download after completion. For a different results root, use `python updated_search_study.py --work-dir /path/to/results` directly on the machine with the data.
+This opens the remote tmux session `deletion-updated-search` and runs the Git revision of your local checkout using two CPU workers. Detach with **Ctrl-b**, then **d**. The second optional argument sets CPU workers. The replay processes the original panel and every available passage for each model in the new panel. When the source writes a completion record for a model and passage, both seed designs, probabilities and baseline fits have been saved. Those are sufficient to run the two new methods. Another model can finish the same passage later. Both DEEL hosts must be able to read the same results directory.
+
+A coordinator checks for new work while the producer runs. It sleeps between checks when caught up. It writes interim comparisons and a final table once the producer finishes and the available replays are complete. A failed producer or stale heartbeat leaves the completed work available; the same launcher resumes after the upstream issue is resolved. Each seed has its own resumable file.
+
+```bash
+ssh deel13 'cat ~/VSC/token_decomposition_study_results/runs/deletion-updated-search-v1/progress.json'
+./download_deletion_results.sh deel13 updated-snapshot
+./download_deletion_results.sh deel13 updated
+```
+
+Use `updated-snapshot` to take the most recently published interim tables and `updated` to download the final comparison. The filenames keep snapshots distinct from final results. For a one-time pass over available data from the DEEL checkout, use `python updated_search_study.py --snapshot --work-dir /path/to/results`. The `--cohort` option can select the original or replication panel separately. Cohort-specific runs write their own report folders and share seed checkpoints with the combined run.
 
 ## Which rows can share a table
 

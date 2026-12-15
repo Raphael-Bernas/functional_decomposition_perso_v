@@ -160,8 +160,8 @@ def _coverage(root, cohort):
         for model in PAPER_MODELS:
             base = root/cohort.name/model/'cases'/cid
             row[model+'_updated_seeds'] = (sum((base/f'seed-{s}'/'result.json').is_file() for s in (0,1))
-                                           if cid in case_ids else 0)
-        row['updated_all_three'] = all(row[m+'_updated_seeds'] == 2 for m in PAPER_MODELS)
+                                           if record[model] == 'scored' else 0)
+        row['updated_all_three'] = cid in case_ids and all(row[m+'_updated_seeds'] == 2 for m in PAPER_MODELS)
         records.append(row)
     result = pd.DataFrame(records)
     if (len(case_ids) != len(cohort.cases) or len(result) != cohort.planned_count or result.case.duplicated().any()
@@ -170,10 +170,10 @@ def _coverage(root, cohort):
     return result
 
 
-def build_report(root, cohorts):
+def build_report(root, cohorts, *, output=None):
     """Report each cohort separately, using a common passage set for all three models."""
     root = Path(root)
-    out = root/'report'
+    out = Path(output) if output is not None else root/'report'
     out.mkdir(parents=True, exist_ok=True)
     with (out/'.report.lock').open('a') as lock, tempfile.TemporaryDirectory(dir=out) as name:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -189,6 +189,7 @@ def build_report(root, cohorts):
             coverage.append(cov)
             complete = set(cov.loc[cov.updated_all_three,'case'])
             counts[label] = dict(panel_sha256=cohort.panel_sha256, source_planned=len(cov),
+                                 source_scored_by_model={m:int(cov[m].eq('scored').sum()) for m in PAPER_MODELS},
                                  source_scored_all_three=len(cohort.cases), updated_all_three=len(complete),
                                  completed_seeds_by_model={m:int(cov[m+'_updated_seeds'].sum()) for m in PAPER_MODELS})
             base = {k:v for k,v in counts[label].items() if k in ('source_planned','source_scored_all_three','updated_all_three')}
@@ -236,7 +237,8 @@ def build_report(root, cohorts):
             "Each cohort has its own paper.csv. The top-level paper.csv stacks those tables by cohort and model. "
             "Original is the historical comparison panel. Replication is the independently drawn panel.\n\n"
             "All methods share the passages with two sealed seeds for all three models. coverage.csv also "
-            "retains every planned source case and reports its source status and available replay seeds.\n\n"
+            "retains every planned source case and reports its source status and available replay seeds. "
+            "Individual models can finish their replays before the passage enters the joint table.\n\n"
             "At a fixed budget, queries is the charged number of distinct model inputs and nonzero is the "
             "number of nonconstant nonzero terms in the method's own representation. Compute nonzero/queries "
             "within each seed, then average the two seeds. Means, medians and sample standard deviations "

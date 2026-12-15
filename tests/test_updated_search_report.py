@@ -90,3 +90,18 @@ def test_partial_cohorts_and_invalid_replacement(tmp_path):
     with pytest.raises(ValueError,match='invalid fixed-budget'):
         build_report(tmp_path,panels)
     assert previous == (out/'counts.json').read_bytes()
+
+
+def test_available_single_model_seeds_count_before_the_joint_table(tmp_path):
+    panel = prepare(tmp_path, 'replication')
+    write_seeds(tmp_path, panel)
+    delayed = panel.cases.pop(0)
+    panel.coverage[0].update(llama='pending', **{'gemma-base':'partial'}, scored_in_all_three=False)
+    out = build_report(tmp_path, {panel.name:panel})
+    row = pd.read_csv(out/'coverage.csv').set_index('case').loc[delayed['id']]
+    assert row.qwen2b_updated_seeds == 2 and row.llama_updated_seeds == 0
+    assert not row.updated_all_three
+    counts = json.loads((out/'counts.json').read_bytes())['replication']
+    assert counts['source_scored_by_model'] == {'qwen2b':3, 'llama':2, 'gemma-base':2}
+    assert counts['updated_all_three'] == 1
+    assert delayed['id'] not in set(pd.read_csv(out/'replication/seed_fits.csv.gz').case)
